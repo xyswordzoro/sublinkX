@@ -31,7 +31,9 @@ var ICONS = {
   zap2: '<polygon points="13 2 3 14 10 14 11 22 21 10 14 10 15 2"/>',
   clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
   lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
-  user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>'
+  user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+  list: '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>'
 };
 function icon(name, size) {
   size = size || 17;
@@ -689,6 +691,55 @@ function geoBadge(code) {
     esc(code) + '</span>';
 }
 
+function nodeProtoMeta(link) {
+  var raw = (link || '').trim();
+  var scheme = (raw.split('://')[0] || '').toLowerCase();
+  var map = {
+    anytls: 'AnyTLS', vless: 'VLESS', vmess: 'VMess', trojan: 'Trojan',
+    ss: 'Shadowsocks', ssr: 'SSR', hy: 'Hysteria', hysteria: 'Hysteria',
+    hy2: 'Hysteria2', hysteria2: 'Hysteria2', tuic: 'TUIC',
+    http: 'Sub', https: 'Sub'
+  };
+  var name = map[scheme] || (scheme ? scheme.toUpperCase() : 'Node');
+  var tag = '';
+  if (scheme === 'hy' || scheme === 'hysteria' || scheme === 'hy2' || scheme === 'hysteria2' || scheme === 'tuic') {
+    tag = 'udp';
+  } else if (raw.indexOf('security=reality') >= 0) {
+    tag = 'reality';
+  } else if (raw.indexOf('security=tls') >= 0 || scheme === 'trojan' || scheme === 'anytls') {
+    tag = 'tls';
+  } else if (scheme === 'ss' || scheme === 'vmess' || scheme === 'vless') {
+    tag = 'tcp';
+  }
+  return tag ? (name + ' :: ' + tag) : name;
+}
+
+function nodeCardLatency(v) {
+  if (!v) return '<span class="nc-lat dim">未测速</span>';
+  if (v < 0) return '<span class="nc-lat bad">超时</span>';
+  var cls = v <= 300 ? 'good' : (v <= 800 ? 'mid' : 'slow');
+  return '<span class="nc-lat ' + cls + '">' + v + 'ms</span>';
+}
+
+function nodeCardHtml(n) {
+  var flag = n.Country ? '<img class="nc-flag" src="https://flagcdn.com/w40/' + esc(n.Country.toLowerCase()) + '.png" alt="' + esc(n.Country) + '" title="' + esc(n.Country) + '" onerror="this.style.display=\'none\'"/>' : '';
+  return '<article class="node-card" data-id="' + n.ID + '">' +
+    '<div class="nc-head">' +
+      '<b class="nc-name" title="' + esc(n.Name || '(未命名)') + '">' + esc(n.Name || '(未命名)') + '</b>' +
+      flag +
+    '</div>' +
+    '<div class="nc-mid">' + nodeCardLatency(n.Latency) + '</div>' +
+    '<div class="nc-foot">' +
+      '<span class="nc-proto">' + esc(nodeProtoMeta(n.Link)) + '</span>' +
+      '<span class="nc-ops">' +
+        '<button class="nc-btn" data-act="copy" aria-label="复制链接" title="复制链接">' + icon('copy', 13) + '</button>' +
+        '<button class="nc-btn" data-act="edit" aria-label="编辑" title="编辑">' + icon('edit', 13) + '</button>' +
+        '<button class="nc-btn danger" data-act="del" aria-label="删除" title="删除">' + icon('trash', 13) + '</button>' +
+      '</span>' +
+    '</div>' +
+  '</article>';
+}
+
 function nodeRowHtml(n) {
   return '<tr data-id="' + n.ID + '"><td><b>' + esc(n.Name || '(未命名)') + '</b></td><td>' + latencyBadge(n.Latency) +
     '</td><td><span class="mono truncate" title="' + esc(n.Link) + '">' + esc(n.Link) + '</span></td>' +
@@ -705,17 +756,31 @@ async function renderNodes() {
     state.nodes = d.data || [];
   } catch (e) { view.innerHTML = errorBox(e.message); return; }
 
+  var nodeView = localStorage.getItem('sx-node-view') || 'list';
+  if (nodeView !== 'card' && nodeView !== 'list') nodeView = 'list';
+
   view.innerHTML =
     '<div class="page-bar"><input id="node-search" class="input" placeholder="搜索名称、分组、链接…"/>' +
     '<span class="page-count" id="node-count"></span>' +
-    '<div style="margin-left:auto; display:flex; gap:10px">' +
+    '<div style="margin-left:auto; display:flex; align-items:center; gap:10px; flex-wrap:wrap">' +
+    '<div class="view-switch" role="group" aria-label="切换视图">' +
+      '<button type="button" class="vs-btn' + (nodeView === 'list' ? ' on' : '') + '" data-nv="list" title="列表模式">' + icon('list', 14) + '<span>列表</span></button>' +
+      '<button type="button" class="vs-btn' + (nodeView === 'card' ? ' on' : '') + '" data-nv="card" title="卡片模式">' + icon('grid', 14) + '<span>卡片</span></button>' +
+    '</div>' +
     '<button id="btn-lat-test" class="btn" type="button">' + icon('activity', 15) + '测速</button>' +
     '<button id="btn-geo-test" class="btn" type="button">' + icon('globe', 15) + '国家测试</button>' +
     '<button id="btn-lat-set" class="btn" type="button">' + icon('settings', 15) + '测速设置</button>' +
     '<button id="btn-add-node" class="btn btn-primary" type="button">' + icon('plus', 15) + '添加节点</button>' +
     '</div></div>' +
-    '<section class="tile"><table class="table"><thead><tr><th>名称</th><th>延迟</th><th>链接</th><th>国家</th><th class="ops">操作</th></tr></thead>' +
-    '<tbody id="node-rows"></tbody></table><p id="node-empty" class="empty" hidden>暂无节点 · 点击右上角「添加节点」粘贴 ss:// vmess:// 等分享链接</p></section>';
+    '<section class="tile" id="node-table-wrap"' + (nodeView === 'card' ? ' hidden' : '') + '>' +
+      '<table class="table"><thead><tr><th>名称</th><th>延迟</th><th>链接</th><th>国家</th><th class="ops">操作</th></tr></thead>' +
+      '<tbody id="node-rows"></tbody></table>' +
+      '<p id="node-empty" class="empty" hidden>暂无节点 · 点击右上角「添加节点」粘贴 ss:// vmess:// 等分享链接</p>' +
+    '</section>' +
+    '<section class="node-cards-wrap" id="node-card-wrap"' + (nodeView === 'list' ? ' hidden' : '') + '>' +
+      '<div class="node-cards" id="node-cards"></div>' +
+      '<section class="tile" id="node-card-empty" hidden><p class="empty">暂无节点 · 点击右上角「添加节点」粘贴 ss:// vmess:// 等分享链接</p></section>' +
+    '</section>';
 
   function drawRows(kw) {
     kw = (kw || '').trim().toLowerCase();
@@ -726,29 +791,50 @@ async function renderNodes() {
     });
     $('#node-rows').innerHTML = rows.map(nodeRowHtml).join('');
     $('#node-empty').hidden = rows.length > 0;
+    $('#node-cards').innerHTML = rows.map(nodeCardHtml).join('');
+    $('#node-card-empty').hidden = rows.length > 0;
     $('#node-count').textContent = rows.length + ' / ' + state.nodes.length;
   }
   drawRows(state.pendingSearch || '');
   if (state.pendingSearch) { $('#node-search').value = state.pendingSearch; state.pendingSearch = null; }
   $('#node-search').addEventListener('input', function (e) { drawRows(e.target.value); });
 
+  document.querySelectorAll('.vs-btn').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      nodeView = btn.dataset.nv;
+      localStorage.setItem('sx-node-view', nodeView);
+      document.querySelectorAll('.vs-btn').forEach(function (b) { b.classList.toggle('on', b.dataset.nv === nodeView); });
+      $('#node-table-wrap').hidden = nodeView === 'card';
+      $('#node-card-wrap').hidden = nodeView === 'list';
+    });
+  });
+
   $('#btn-add-node').addEventListener('click', openNodeAdd);
   $('#btn-lat-set').addEventListener('click', openLatencySettings);
   $('#btn-geo-test').addEventListener('click', runGeoTest);
   $('#btn-lat-test').addEventListener('click', runLatencyTest);
-  $('#node-rows').addEventListener('click', function (e) {
+
+  function handleNodeAction(e) {
     var btn = e.target.closest('button[data-act]');
     if (!btn) return;
-    var tr = btn.closest('tr');
-    var node = state.nodes.find(function (n) { return String(n.ID) === tr.dataset.id; });
+    var holder = btn.closest('[data-id]');
+    if (!holder) return;
+    var node = state.nodes.find(function (n) { return String(n.ID) === holder.dataset.id; });
     if (!node) return;
-    if (btn.dataset.act === 'edit') openNodeEdit(node);
-    else confirmDlg('确定删除节点「' + (node.Name || node.Link) + '」吗？', '删除', async function () {
-      await api('/api/v1/nodes/delete', { method: 'DELETE', query: { id: node.ID } });
-      toast('删除成功', true);
-      renderNodes();
-    });
-  });
+    if (btn.dataset.act === 'copy') {
+      copyText(node.Link || '');
+    } else if (btn.dataset.act === 'edit') {
+      openNodeEdit(node);
+    } else {
+      confirmDlg('确定删除节点「' + (node.Name || node.Link) + '」吗？', '删除', async function () {
+        await api('/api/v1/nodes/delete', { method: 'DELETE', query: { id: node.ID } });
+        toast('删除成功', true);
+        renderNodes();
+      });
+    }
+  }
+  $('#node-rows').addEventListener('click', handleNodeAction);
+  $('#node-cards').addEventListener('click', handleNodeAction);
 
   if (state.pendingDialog === 'add-node') { state.pendingDialog = null; openNodeAdd(); }
 }
