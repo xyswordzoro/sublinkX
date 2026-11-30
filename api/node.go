@@ -260,9 +260,9 @@ func NodeAdd(c *gin.Context) {
 		Name: name,
 		Link: link,
 	}
-	if link == "" && !strings.Contains(link, "://") {
+	if link == "" || !strings.Contains(link, "://") {
 		c.JSON(400, gin.H{
-			"msg": "link不能为空或者格式不正确,请检查链接是否包含协议头,例如 http:// 或 https://",
+			"msg": "link不能为空或者格式不正确,请检查链接是否包含协议头,例如 vless:// 或 trojan://",
 		})
 		return
 	}
@@ -378,10 +378,8 @@ func NodesGroup(c *gin.Context) {
 
 // 节点统计
 func NodesTotal(c *gin.Context) {
-	var nodes []models.Node
-	nodes, err := models.GetNodeList()
-	count := len(nodes)
-	if err != nil {
+	var count int64
+	if err := models.DB.Model(&models.Node{}).Count(&count).Error; err != nil {
 		c.JSON(500, gin.H{
 			"msg": "获取不到节点统计",
 		})

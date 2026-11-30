@@ -22,19 +22,6 @@ type User struct {
 	Email    string
 }
 
-// 新增用户
-func UserAdd(c *gin.Context) {
-	user := &models.User{
-		Username: "test",
-		Password: "test",
-	}
-	err := user.Create()
-	if err != nil {
-		log.Println("创建用户失败")
-	}
-	c.String(200, "创建用户成功")
-}
-
 // 获取用户信息
 func UserMe(c *gin.Context) {
 	// 获取jwt中的username
@@ -151,7 +138,6 @@ func UserPages(c *gin.Context) {
 func UserSet(c *gin.Context) {
 	NewUsername := c.PostForm("username")
 	NewPassword := c.PostForm("password")
-	log.Println(NewUsername, NewPassword)
 	if NewUsername == "" || NewPassword == "" {
 		c.JSON(400, gin.H{
 			"code": "00001",
@@ -168,8 +154,8 @@ func UserSet(c *gin.Context) {
 	if err != nil {
 		log.Println(err)
 		c.JSON(400, gin.H{
-			"code": "00000",
-			"msg":  err,
+			"code": "00001",
+			"msg":  err.Error(),
 		})
 		return
 	}

@@ -10,10 +10,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// 随机密钥
-
-// var Secret = []byte("sublink") // 秘钥
-var Secret = []byte(models.ReadConfig().JwtSecret) // 从配置文件读取JWT密钥
+// GetSecret 运行时读取 JWT 密钥，避免包初始化早于 ConfigInit 导致密钥为空
+func GetSecret() []byte {
+	return []byte(models.ReadConfig().JwtSecret)
+}
 
 // JwtClaims jwt声明
 type JwtClaims struct {
@@ -37,20 +37,20 @@ func AuthorToken(c *gin.Context) {
 			return
 		}
 	}
-	token := c.Request.Header.Get("Authorization")
+	token := strings.TrimSpace(c.Request.Header.Get("Authorization"))
 	if token == "" {
-		c.JSON(400, gin.H{"msg": "请求未携带token"})
-		c.Abort()
-		return
-	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		c.JSON(400, gin.H{"msg": "token格式错误"})
+		c.JSON(http.StatusUnauthorized, gin.H{"code": 401, "msg": "请求未携带token"})
 		c.Abort()
 		return
 	}
 	// 去掉Bearer前缀
-	token = strings.Replace(token, "Bearer ", "", -1)
+	token = strings.TrimSpace(strings.TrimPrefix(token, "Bearer "))
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		c.JSON(http.StatusUnauthorized, gin.H{"code": 401, "msg": "token格式错误"})
+		c.Abort()
+		return
+	}
 	mc, err := ParseToken(token)
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{
@@ -66,9 +66,16 @@ func AuthorToken(c *gin.Context) {
 
 // ParseToken 解析JWT
 func ParseToken(tokenString string) (*JwtClaims, error) {
+	secret := GetSecret()
+	if len(secret) == 0 {
+		return nil, errors.New("jwt secret is not configured")
+	}
 	// 解析token
-	token, err := jwt.ParseWithClaims(tokenString, &JwtClaims{}, func(token *jwt.Token) (i interface{}, err error) {
-		return Secret, nil
+	token, err := jwt.ParseWithClaims(tokenString, &JwtClaims{}, func(token *jwt.Token) (interface{}, error) {
+		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
+			return nil, errors.New("unexpected signing method")
+		}
+		return secret, nil
 	})
 	if err != nil {
 		return nil, err

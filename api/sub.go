@@ -14,10 +14,8 @@ import (
 )
 
 func SubTotal(c *gin.Context) {
-	var Sub models.Subcription
-	subs, err := Sub.List()
-	count := len(subs)
-	if err != nil {
+	var count int64
+	if err := models.DB.Model(&models.Subcription{}).Count(&count).Error; err != nil {
 		c.JSON(500, gin.H{
 			"msg": "取得订阅总数失败",
 		})

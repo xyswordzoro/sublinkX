@@ -15,6 +15,7 @@ import (
 	"sublink/node"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 const (
@@ -100,9 +101,14 @@ func NodeLatencyTest(c *gin.Context) {
 		}(i, n)
 	}
 	wg.Wait()
-	for i, n := range nodes {
-		models.DB.Model(&models.Node{}).Where("id = ?", n.ID).Update("latency", results[i].Latency)
-	}
+	_ = models.DB.Transaction(func(tx *gorm.DB) error {
+		for i, n := range nodes {
+			if err := tx.Model(&models.Node{}).Where("id = ?", n.ID).Update("latency", results[i].Latency).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	total := len(nodes)
 	online := 0
 	for _, r := range results {
@@ -113,8 +119,6 @@ func NodeLatencyTest(c *gin.Context) {
 	models.OpLogAdd("面板", "节点测速", fmt.Sprintf("%d/%d 可达", online, total))
 	c.JSON(200, gin.H{"code": "00000", "data": results, "msg": "ok"})
 }
-
-var _ = http.StatusOK
 
 
 // NodeGeoTest 查询全部节点服务器 IP 的归属国并保存
@@ -186,12 +190,17 @@ func NodeGeoTest(c *gin.Context) {
 	}
 	wg.Wait()
 	found := 0
-	for i, n := range nodes {
-		models.DB.Model(&models.Node{}).Where("id = ?", n.ID).Update("country", results[i].Country)
-		if results[i].Country != "" {
-			found++
+	_ = models.DB.Transaction(func(tx *gorm.DB) error {
+		for i, n := range nodes {
+			if err := tx.Model(&models.Node{}).Where("id = ?", n.ID).Update("country", results[i].Country).Error; err != nil {
+				return err
+			}
+			if results[i].Country != "" {
+				found++
+			}
 		}
-	}
+		return nil
+	})
 	models.OpLogAdd("面板", "国家测试", fmt.Sprintf("%d/%d 已识别", found, len(nodes)))
 	c.JSON(200, gin.H{"code": "00000", "data": results, "msg": "ok"})
 }

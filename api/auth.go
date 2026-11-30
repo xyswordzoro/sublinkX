@@ -15,6 +15,9 @@ import (
 func GetToken(username string) (string, error) {
 	// 过期时间天
 	ExpireDays := models.ReadConfig().ExpireDays
+	if ExpireDays <= 0 {
+		ExpireDays = 14
+	}
 	c := &middlewares.JwtClaims{
 		Username: username,
 		StandardClaims: jwt.StandardClaims{
@@ -24,7 +27,7 @@ func GetToken(username string) (string, error) {
 		},
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, c)
-	return token.SignedString(middlewares.Secret)
+	return token.SignedString(middlewares.GetSecret())
 }
 
 // 获取captcha图形验证码

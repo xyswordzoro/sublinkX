@@ -4,9 +4,21 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync"
+	"time"
+
 	"sublink/utils"
 
 	"gopkg.in/yaml.v3"
+)
+
+const configFilePath = "./db/config.yaml"
+
+var (
+	configMu      sync.RWMutex
+	configCache   Config
+	configModTime time.Time
+	configLoaded  bool
 )
 
 // type Config struct {
@@ -42,8 +54,12 @@ var comment string = `# jwt_secret: JWT密钥
 
 // 初始化配置
 func ConfigInit() {
+	if err := os.MkdirAll("./db", 0755); err != nil {
+		log.Println("创建配置目录失败:", err)
+		return
+	}
 	// 检查配置文件是否存在
-	if _, err := os.Stat("./db/config.yaml"); os.IsNotExist(err) {
+	if _, err := os.Stat(configFilePath); os.IsNotExist(err) {
 		R := utils.RandString(31) // 生成随机字符串作为JWT密钥
 		// 如果不存在则创建默认配置文件
 		defaultConfig := Config{
@@ -59,29 +75,68 @@ func ConfigInit() {
 			return
 		}
 		data = []byte(comment + string(data)) // 添加注释
-		err = os.WriteFile("./db/config.yaml", data, 0644)
+		configMu.Lock()
+		err = os.WriteFile(configFilePath, data, 0644)
 		if err != nil {
+			configMu.Unlock()
 			fmt.Println("写入文件失败:", err)
 			return
 		}
+		if info, statErr := os.Stat(configFilePath); statErr == nil {
+			configCache = defaultConfig
+			configModTime = info.ModTime()
+			configLoaded = true
+		}
+		configMu.Unlock()
 		log.Println("配置文件不存在，已创建默认配置文件")
 	}
 }
 
-// 读取配置
-func ReadConfig() Config {
-	file, err := os.ReadFile("./db/config.yaml")
+func readConfigLocked() Config {
+	info, statErr := os.Stat(configFilePath)
+	if statErr == nil && configLoaded && info.ModTime().Equal(configModTime) {
+		return configCache
+	}
+	file, err := os.ReadFile(configFilePath)
 	if err != nil {
 		log.Println(err)
+		return Config{}
 	}
 	cfg := Config{}
-	yaml.Unmarshal(file, &cfg)
+	if err := yaml.Unmarshal(file, &cfg); err != nil {
+		log.Println("解析配置文件失败:", err)
+	}
+	if statErr == nil {
+		configCache = cfg
+		configModTime = info.ModTime()
+		configLoaded = true
+	}
 	return cfg
+}
+
+// 读取配置（带文件修改时间感知的内存缓存与并发保护）
+func ReadConfig() Config {
+	configMu.RLock()
+	if configLoaded {
+		if info, err := os.Stat(configFilePath); err == nil && info.ModTime().Equal(configModTime) {
+			cfg := configCache
+			configMu.RUnlock()
+			return cfg
+		}
+	}
+	configMu.RUnlock()
+
+	configMu.Lock()
+	defer configMu.Unlock()
+	return readConfigLocked()
 }
 
 // 设置配置
 func SetConfig(newCfg Config) {
-	oldCfg := ReadConfig() // 读取旧的配置文件
+	configMu.Lock()
+	defer configMu.Unlock()
+
+	oldCfg := readConfigLocked() // 读取旧的配置文件
 	// 覆盖新的字段
 	if newCfg.JwtSecret != "" {
 		oldCfg.JwtSecret = newCfg.JwtSecret
@@ -113,16 +168,34 @@ func SetConfig(newCfg Config) {
 	if newCfg.GeoQueryURL != "" {
 		oldCfg.GeoQueryURL = newCfg.GeoQueryURL
 	}
-	WriteConfig(oldCfg)
+	writeConfigLocked(oldCfg)
 }
 
-// WriteConfig 将配置写回文件
-func WriteConfig(cfg Config) {
+func writeConfigLocked(cfg Config) {
+	if err := os.MkdirAll("./db", 0755); err != nil {
+		log.Println("创建配置目录失败:", err)
+		return
+	}
 	data, err := yaml.Marshal(&cfg)
 	if err != nil {
 		log.Println(err)
 		return
 	}
 	data = []byte(comment + string(data)) // 添加注释
-	os.WriteFile("./db/config.yaml", data, 0644)
+	if err := os.WriteFile(configFilePath, data, 0644); err != nil {
+		log.Println("写入配置文件失败:", err)
+		return
+	}
+	if info, err := os.Stat(configFilePath); err == nil {
+		configCache = cfg
+		configModTime = info.ModTime()
+		configLoaded = true
+	}
+}
+
+// WriteConfig 将配置写回文件
+func WriteConfig(cfg Config) {
+	configMu.Lock()
+	defer configMu.Unlock()
+	writeConfigLocked(cfg)
 }

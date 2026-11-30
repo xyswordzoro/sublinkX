@@ -10,20 +10,21 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
+
 	"sublink/models"
 	"sublink/node"
 
 	"github.com/gin-gonic/gin"
 )
 
-var SunName string
+var subHTTPClient = &http.Client{Timeout: 15 * time.Second}
 
-// md5加密
+// Md5 计算字符串的十六进制 MD5
 func Md5(src string) string {
 	m := md5.New()
 	m.Write([]byte(src))
-	res := hex.EncodeToString(m.Sum(nil))
-	return res
+	return hex.EncodeToString(m.Sum(nil))
 }
 
 // subNodeList 订阅自动包含全部节点（下发时动态读取，节点增删立即生效）
@@ -34,252 +35,162 @@ func subNodeList() []models.Node {
 	}
 	return ns
 }
-func GetClient(c *gin.Context) {
-	// 获取协议头
-	token := c.Query("token")
-	ClientIndex := c.Query("client") // 客户端标识
-	if token == "" {
-		log.Println("token为空")
-		c.Writer.WriteString("token为空")
-		return
+
+// fetchRemoteSubLinks 带超时拉取远程订阅链接并解码为节点行
+func fetchRemoteSubLinks(rawURL string) []string {
+	resp, err := subHTTPClient.Get(rawURL)
+	if err != nil {
+		log.Println("拉取远程订阅失败:", rawURL, err)
+		return nil
 	}
-	// fmt.Println(c.Query("token"))
-	Sub := new(models.Subcription)
-	// 获取所有订阅
-	list, _ := Sub.List()
-	// 查找订阅是否包含此名字
-	for _, sub := range list {
-		// 数据库订阅名字赋值变量
-		SunName = sub.Name
-		//查找token的md5是否匹配并且转换成小写
-		if Md5(SunName) == strings.ToLower(token) {
-			// 判断是否带客户端参数
-			switch ClientIndex {
-			case "clash":
-				GetClash(c)
-				return
-			case "surge":
-				GetSurge(c)
-				return
-			case "v2ray":
-				GetV2ray(c)
-				return
-			}
-			// 自动识别客户端
-			ClientList := []string{"clash", "surge"}
-			for k, v := range c.Request.Header {
-				if k == "User-Agent" {
-					for _, UserAgent := range v {
-						if UserAgent == "" {
-							fmt.Println("User-Agent为空")
-						}
-						// fmt.Println("协议头:", UserAgent)
-						// 遍历客户端列表
-						// SunName = sub.Name
-						for _, client := range ClientList {
-							// fmt.Println(strings.ToLower(UserAgent), strings.ToLower(client))
-							// fmt.Println(strings.Contains(strings.ToLower(UserAgent), strings.ToLower(client)))
-							if strings.Contains(strings.ToLower(UserAgent), strings.ToLower(client)) {
-								// fmt.Println("客户端", client)
-								switch client {
-								case "clash":
-									GetClash(c)
-									return
-								case "surge":
-									GetSurge(c)
-									return
-								default:
-									fmt.Println("未知客户端") // 这个应该是不能达到的，因为已经在上面列出所有情况
-								}
-								// 找到匹配的客户端后退出循环
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		log.Println("读取远程订阅失败:", rawURL, err)
+		return nil
+	}
+	decoded := node.Base64Decode(string(body))
+	var out []string
+	for _, line := range strings.Split(strings.ReplaceAll(decoded, "\r\n", "\n"), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
 
-							}
-						}
-						GetV2ray(c)
-					}
-
+// expandSubNodeLinks 将节点列表展开为单条分享链接切片（支持逗号分隔与远程订阅 URL）
+func expandSubNodeLinks(nodes []models.Node) []string {
+	var urls []string
+	for _, v := range nodes {
+		link := strings.TrimSpace(v.Link)
+		if link == "" {
+			continue
+		}
+		switch {
+		case strings.Contains(link, ","):
+			for _, part := range strings.Split(link, ",") {
+				if p := strings.TrimSpace(part); p != "" {
+					urls = append(urls, p)
 				}
 			}
+		case strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://"):
+			urls = append(urls, fetchRemoteSubLinks(link)...)
+		default:
+			urls = append(urls, link)
 		}
+	}
+	return urls
+}
+
+// GetClient 统一订阅下发入口（无全局可变状态，并发安全）
+func GetClient(c *gin.Context) {
+	token := strings.TrimSpace(c.Query("token"))
+	clientParam := strings.ToLower(strings.TrimSpace(c.Query("client")))
+	if token == "" {
+		log.Println("token为空")
+		c.String(http.StatusBadRequest, "token为空")
+		return
+	}
+	var subModel models.Subcription
+	list, err := subModel.List()
+	if err != nil {
+		c.String(http.StatusInternalServerError, "读取订阅列表失败")
+		return
+	}
+	targetToken := strings.ToLower(token)
+	var matched *models.Subcription
+	for i := range list {
+		if Md5(list[i].Name) == targetToken {
+			matched = &list[i]
+			break
+		}
+	}
+	if matched == nil {
+		c.String(http.StatusNotFound, "找不到对应订阅")
+		return
 	}
 
+	switch clientParam {
+	case "clash":
+		renderClash(c, *matched)
+		return
+	case "surge":
+		renderSurge(c, *matched)
+		return
+	case "v2ray":
+		renderV2ray(c, *matched)
+		return
+	}
+
+	ua := strings.ToLower(c.Request.UserAgent())
+	switch {
+	case strings.Contains(ua, "clash"):
+		renderClash(c, *matched)
+	case strings.Contains(ua, "surge"):
+		renderSurge(c, *matched)
+	default:
+		renderV2ray(c, *matched)
+	}
 }
-func GetV2ray(c *gin.Context) {
-	var sub models.Subcription
-	if SunName == "" {
-		c.Writer.WriteString("订阅名为空")
-		return
-	}
-	// subname := c.Param("subname")
-	// subname := SunName
-	// subname = node.Base64Decode(subname)
-	sub.Name = SunName
-	err := sub.Find()
-	if err != nil {
-		c.Writer.WriteString("找不到这个订阅:" + SunName)
-		return
-	}
-	err = sub.Find()
-	if err != nil {
-		c.Writer.WriteString("读取错误")
-		return
-	}
+
+func renderV2ray(c *gin.Context, sub models.Subcription) {
+	urls := expandSubNodeLinks(subNodeList())
 	baselist := ""
-	for _, v := range subNodeList() {
-		switch {
-		// 如果包含多条节点
-		case strings.Contains(v.Link, ","):
-			links := strings.Split(v.Link, ",")
-			baselist += strings.Join(links, "\n") + "\n"
-			continue
-		//如果是订阅转换
-		case strings.Contains(v.Link, "http://") || strings.Contains(v.Link, "https://"):
-			resp, err := http.Get(v.Link)
-			if err != nil {
-				log.Println(err)
-				return
-			}
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(resp.Body)
-			nodes := node.Base64Decode(string(body))
-			baselist += nodes + "\n"
-		// 默认
-		default:
-			baselist += v.Link + "\n"
-		}
+	if len(urls) > 0 {
+		baselist = strings.Join(urls, "\n") + "\n"
 	}
-	c.Set("subname", SunName)
-	filename := fmt.Sprintf("%s.txt", SunName)
+	c.Set("subname", sub.Name)
+	filename := fmt.Sprintf("%s.txt", sub.Name)
 	encodedFilename := url.QueryEscape(filename)
 	c.Writer.Header().Set("Content-Disposition", "inline; filename*=utf-8''"+encodedFilename)
 	c.Writer.Header().Set("Content-Type", "text/html; charset=utf-8")
-	c.Writer.WriteString(node.Base64Encode(baselist))
+	_, _ = c.Writer.WriteString(node.Base64Encode(baselist))
 }
-func GetClash(c *gin.Context) {
-	var sub models.Subcription
-	// subname := c.Param("subname")
-	// subname := node.Base64Decode(SunName)
-	sub.Name = SunName
-	err := sub.Find()
-	if err != nil {
-		c.Writer.WriteString("找不到这个订阅:" + SunName)
-		return
-	}
-	// err = sub.Find()
 
-	urls := []string{}
-
-	for _, v := range subNodeList() {
-		log.Println("节点信息:", v)
-		log.Println("节点链接:", v.Link)
-		switch {
-		// 如果包含多条节点
-		case strings.Contains(v.Link, ","):
-			links := strings.Split(v.Link, ",")
-			urls = append(urls, links...)
-			continue
-		//如果是订阅转换
-		case strings.Contains(v.Link, "http://") || strings.Contains(v.Link, "https://"):
-			resp, err := http.Get(v.Link)
-			if err != nil {
-				log.Println(err)
-				return
-			}
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(resp.Body)
-			nodes := node.Base64Decode(string(body))
-			links := strings.Split(nodes, "\n")
-			urls = append(urls, links...)
-		// 默认
-		default:
-			urls = append(urls, v.Link)
-		}
-	}
-	log.Println("urls", urls)
+func renderClash(c *gin.Context, sub models.Subcription) {
+	urls := expandSubNodeLinks(subNodeList())
 	var configs node.SqlConfig
-	err = json.Unmarshal([]byte(sub.Config), &configs)
-	if err != nil {
-		c.Writer.WriteString("配置读取错误")
+	if err := json.Unmarshal([]byte(sub.Config), &configs); err != nil {
+		c.String(http.StatusInternalServerError, "配置读取错误")
 		return
 	}
-	DecodeClash, err := node.EncodeClash(urls, configs)
+	decodedClash, err := node.EncodeClash(urls, configs)
 	if err != nil {
-		c.Writer.WriteString(err.Error())
+		c.String(http.StatusInternalServerError, err.Error())
 		return
 	}
-	c.Set("subname", SunName)
-	filename := fmt.Sprintf("%s.yaml", SunName)
+	c.Set("subname", sub.Name)
+	filename := fmt.Sprintf("%s.yaml", sub.Name)
 	encodedFilename := url.QueryEscape(filename)
 	c.Writer.Header().Set("Content-Disposition", "inline; filename*=utf-8''"+encodedFilename)
 	c.Writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	c.Writer.WriteString(string(DecodeClash))
+	_, _ = c.Writer.Write(decodedClash)
 }
-func GetSurge(c *gin.Context) {
-	var sub models.Subcription
-	// subname := c.Param("subname")
-	// subname := node.Base64Decode(SunName)
-	sub.Name = SunName
-	err := sub.Find()
-	if err != nil {
-		c.Writer.WriteString("找不到这个订阅:" + SunName)
-		return
-	}
-	err = sub.Find()
-	if err != nil {
-		c.Writer.WriteString("读取错误")
-		return
-	}
-	urls := []string{}
-	for _, v := range subNodeList() {
-		switch {
-		// 如果包含多条节点
-		case strings.Contains(v.Link, ","):
-			links := strings.Split(v.Link, ",")
-			urls = append(urls, links...)
-			continue
-		//如果是订阅转换
-		case strings.Contains(v.Link, "http://") || strings.Contains(v.Link, "https://"):
-			resp, err := http.Get(v.Link)
-			if err != nil {
-				log.Println(err)
-				return
-			}
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(resp.Body)
-			nodes := node.Base64Decode(string(body))
-			links := strings.Split(nodes, "\n")
-			urls = append(urls, links...)
-		// 默认
-		default:
-			urls = append(urls, v.Link)
-		}
-	}
 
+func renderSurge(c *gin.Context, sub models.Subcription) {
+	urls := expandSubNodeLinks(subNodeList())
 	var configs node.SqlConfig
-	err = json.Unmarshal([]byte(sub.Config), &configs)
-	if err != nil {
-		c.Writer.WriteString("配置读取错误")
+	if err := json.Unmarshal([]byte(sub.Config), &configs); err != nil {
+		c.String(http.StatusInternalServerError, "配置读取错误")
 		return
 	}
-	// log.Println("surge路径:", configs)
-	DecodeClash, err := node.EncodeSurge(urls, configs)
+	decodedSurge, err := node.EncodeSurge(urls, configs)
 	if err != nil {
-		c.Writer.WriteString(err.Error())
+		c.String(http.StatusInternalServerError, err.Error())
 		return
 	}
-	c.Set("subname", SunName)
-	filename := fmt.Sprintf("%s.conf", SunName)
+	c.Set("subname", sub.Name)
+	filename := fmt.Sprintf("%s.conf", sub.Name)
 	encodedFilename := url.QueryEscape(filename)
 	c.Writer.Header().Set("Content-Disposition", "inline; filename*=utf-8''"+encodedFilename)
 	c.Writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	if strings.Contains(decodedSurge, "#!MANAGED-CONFIG") {
+		_, _ = c.Writer.WriteString(decodedSurge)
+		return
+	}
 	host := c.Request.Host
-	url := c.Request.URL.String()
-	// 如果包含头部更新信息
-	if strings.Contains(DecodeClash, "#!MANAGED-CONFIG") {
-		c.Writer.WriteString(DecodeClash)
-		return
-	}
-	// 否则就插入头部更新信息
-	interval := fmt.Sprintf("#!MANAGED-CONFIG %s interval=86400 strict=false", host+url)
-	c.Writer.WriteString(string(interval + "\n" + DecodeClash))
+	reqURL := c.Request.URL.String()
+	interval := fmt.Sprintf("#!MANAGED-CONFIG %s interval=86400 strict=false", host+reqURL)
+	_, _ = c.Writer.WriteString(interval + "\n" + decodedSurge)
 }

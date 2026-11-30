@@ -28,8 +28,8 @@ func ResetUser(username string, password string) {
 		user.Del()
 	}
 
-	//打印输出
-	log.Printf("账号%s,密码%s", username, password)
+	// 打印输出（不记录明文密码）
+	log.Printf("已重置管理员账号: %s", username)
 	User = &models.User{Username: username, Password: password, Role: "admin", Nickname: "管理员"}
 	User.Create()
 }

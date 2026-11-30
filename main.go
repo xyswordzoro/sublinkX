@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"flag"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"sublink/api"
 	"sublink/middlewares"
 	"sublink/models"
@@ -15,6 +17,8 @@ import (
 	"sublink/settings"
 	"sublink/telegram"
 	"sublink/utils"
+	"syscall"
+	"time"
 
 	// 内嵌时区数据库：alpine 镜像无 tzdata，TZ 环境变量才能生效
 	_ "time/tzdata"
@@ -169,6 +173,27 @@ func Run(port int) {
 	if cfg := models.ReadConfig(); cfg.TelegramBotToken != "" {
 		telegram.Start(cfg.TelegramBotToken)
 	}
-	// 启动服务
-	r.Run(fmt.Sprintf("0.0.0.0:%d", port))
+	// 启动服务并支持优雅退出（SIGINT/SIGTERM）
+	srv := &http.Server{
+		Addr:    fmt.Sprintf("0.0.0.0:%d", port),
+		Handler: r,
+	}
+	go func() {
+		log.Printf("SublinkX HTTP 服务监听于 %s", srv.Addr)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("HTTP 服务启动失败: %v", err)
+		}
+	}()
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+	log.Println("收到退出信号，正在优雅关闭服务...")
+	telegram.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Println("HTTP 服务关闭异常:", err)
+	}
+	log.Println("SublinkX 已安全退出")
 }
