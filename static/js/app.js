@@ -123,7 +123,9 @@ async function api(path, opts) {
   if (!res.ok) {
     var msg = data.msg;
     if (msg && typeof msg === 'object') msg = msg.Error || msg.error || JSON.stringify(msg);
-    throw new Error(msg || ('请求失败 ' + res.status));
+    var err = new Error(msg || ('请求失败 ' + res.status));
+    err.data = data;
+    throw err;
   }
   return data;
 }
@@ -241,6 +243,9 @@ async function enterApp() {
   $('#app-view').hidden = false;
   if (!location.hash) location.hash = '#/dashboard';
   route();
+  if (state.me.weakPassword) {
+    toast('当前仍为默认密码 admin / 123456，请尽快前往「系统设置」修改', false);
+  }
   checkUpdate();
   if (!checkUpdate._tm) checkUpdate._tm = setInterval(checkUpdate, 30 * 60 * 1000);
 }
@@ -1536,8 +1541,9 @@ async function renderSettings() {
     '<section class="tile" style="grid-column:span 6"><header class="tile-head">' +
     '<span class="head-ic blue">' + icon('lock', 15) + '</span><h3>修改账号密码</h3></header>' +
     '<form id="pwd-form" style="max-width:340px">' +
-    '<label class="field"><span>新账号</span><input id="f-user" class="input" value="' + esc(me.username || '') + '" required/></label>' +
-    '<label class="field" style="margin-top:14px"><span>新密码</span><input id="f-pass" class="input" type="password" required/></label>' +
+    '<label class="field"><span>当前密码</span><input id="f-old-pass" class="input" type="password" autocomplete="current-password" required/></label>' +
+    '<label class="field" style="margin-top:14px"><span>新账号</span><input id="f-user" class="input" value="' + esc(me.username || '') + '" required/></label>' +
+    '<label class="field" style="margin-top:14px"><span>新密码（至少 6 位）</span><input id="f-pass" class="input" type="password" minlength="6" autocomplete="new-password" required/></label>' +
     '<p class="form-error" id="pwd-error" hidden></p>' +
     '<button class="btn btn-primary" type="submit" style="margin-top:14px">保存并重新登录</button>' +
     '</form></section>' +
@@ -1570,7 +1576,14 @@ async function renderSettings() {
     var err = $('#pwd-error');
     err.hidden = true;
     try {
-      await api('/api/v1/users/update', { method: 'POST', form: { username: $('#f-user').value.trim(), password: $('#f-pass').value } });
+      await api('/api/v1/users/update', {
+        method: 'POST',
+        form: {
+          old_password: $('#f-old-pass').value,
+          username: $('#f-user').value.trim(),
+          password: $('#f-pass').value
+        }
+      });
       toast('修改成功，请使用新账号重新登录', true);
       setTimeout(logoutLocal, 800);
     } catch (ex) {
@@ -1658,7 +1671,24 @@ async function renderLogs() {
 }
 
 /* ================= 启动 ================= */
+var loginCaptchaKey = '';
+async function refreshLoginCaptcha() {
+  try {
+    var d = await api('/api/v1/auth/captcha');
+    loginCaptchaKey = (d.data && d.data.captchaKey) || '';
+    var img = $('#lg-captcha-img');
+    if (img && d.data && d.data.captchaBase64) img.src = d.data.captchaBase64;
+    var box = $('#lg-captcha-box');
+    if (box) box.hidden = false;
+    var inp = $('#lg-captcha');
+    if (inp) { inp.value = ''; inp.required = true; }
+  } catch (e) {}
+}
+
 function bindStaticEvents() {
+  var capImg = $('#lg-captcha-img');
+  if (capImg) capImg.addEventListener('click', refreshLoginCaptcha);
+
   $('#login-form').addEventListener('submit', async function (e) {
     e.preventDefault();
     var err = $('#lg-error');
@@ -1666,19 +1696,28 @@ function bindStaticEvents() {
     var btn = e.target.querySelector('button[type="submit"]');
     btn.disabled = true;
     try {
+      var form = {
+        username: $('#lg-user').value.trim(),
+        password: $('#lg-pass').value
+      };
+      if (loginCaptchaKey) {
+        form.captchaKey = loginCaptchaKey;
+        form.captchaCode = ($('#lg-captcha') ? $('#lg-captcha').value.trim() : '');
+      }
       var d = await api('/api/v1/auth/login', {
         method: 'POST',
-        form: {
-          username: $('#lg-user').value.trim(),
-          password: $('#lg-pass').value
-        }
+        form: form
       });
+      loginCaptchaKey = '';
+      if ($('#lg-captcha-box')) $('#lg-captcha-box').hidden = true;
+      if ($('#lg-captcha')) { $('#lg-captcha').value = ''; $('#lg-captcha').required = false; }
       setToken(d.data.accessToken);
       await enterApp();
       toast('登录成功', true);
     } catch (ex) {
       err.textContent = ex.message || '登录失败';
       err.hidden = false;
+      if (ex.data && ex.data.needCaptcha) refreshLoginCaptcha();
     } finally {
       btn.disabled = false;
     }

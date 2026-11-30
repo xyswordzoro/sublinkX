@@ -6,7 +6,7 @@ import (
 	"strings"
 	"sublink/models"
 
-	"github.com/dgrijalva/jwt-go"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/gin-gonic/gin"
 )
 
@@ -17,26 +17,33 @@ func GetSecret() []byte {
 
 // JwtClaims jwt声明
 type JwtClaims struct {
-	Username string `json:"username"`
-	jwt.StandardClaims
+	Username     string `json:"username"`
+	TokenVersion int    `json:"tv,omitempty"`
+	jwt.RegisteredClaims
 }
 
-// AuthorToken 验证token中间件
+// AuthorToken 安全响应头 + JWT 鉴权中间件
 func AuthorToken(c *gin.Context) {
-	// 定义白名单
-	list := []string{"/static", "/avatars", "/api/v1/auth/login", "/api/v1/auth/captcha", "/c/", "/api/v1/version"}
-	// 如果是首页直接跳过
-	if c.Request.URL.Path == "/" {
+	// 基础安全响应头
+	c.Header("X-Content-Type-Options", "nosniff")
+	c.Header("X-Frame-Options", "DENY")
+	c.Header("Referrer-Policy", "same-origin")
+
+	path := c.Request.URL.Path
+	// 精确匹配白名单（注意：/api/v1/version/check 不放行，防止未登录滥用 GitHub API）
+	if path == "/" || path == "/api/v1/version" || path == "/api/v1/auth/login" || path == "/api/v1/auth/captcha" {
 		c.Next()
 		return
 	}
-	// 如果是白名单直接跳过
-	for _, v := range list {
-		if strings.HasPrefix(c.Request.URL.Path, v) {
+	// 前缀白名单
+	prefixList := []string{"/static/", "/avatars/", "/c/"}
+	for _, v := range prefixList {
+		if strings.HasPrefix(path, v) {
 			c.Next()
 			return
 		}
 	}
+
 	token := strings.TrimSpace(c.Request.Header.Get("Authorization"))
 	if token == "" {
 		c.JSON(http.StatusUnauthorized, gin.H{"code": 401, "msg": "请求未携带token"})
@@ -60,6 +67,18 @@ func AuthorToken(c *gin.Context) {
 		c.Abort()
 		return
 	}
+	// 校验 TokenVersion：退出登录或修改密码后旧 Token 立即失效
+	if models.DB != nil {
+		user := &models.User{Username: mc.Username}
+		if err := user.Find(); err != nil || user.TokenVersion != mc.TokenVersion {
+			c.JSON(http.StatusUnauthorized, gin.H{
+				"code": 401,
+				"msg":  "登录状态已失效，请重新登录",
+			})
+			c.Abort()
+			return
+		}
+	}
 	c.Set("username", mc.Username)
 	c.Next()
 }
@@ -70,17 +89,18 @@ func ParseToken(tokenString string) (*JwtClaims, error) {
 	if len(secret) == 0 {
 		return nil, errors.New("jwt secret is not configured")
 	}
-	// 解析token
-	token, err := jwt.ParseWithClaims(tokenString, &JwtClaims{}, func(token *jwt.Token) (interface{}, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, errors.New("unexpected signing method")
-		}
-		return secret, nil
-	})
+	token, err := jwt.ParseWithClaims(
+		tokenString,
+		&JwtClaims{},
+		func(token *jwt.Token) (interface{}, error) {
+			return secret, nil
+		},
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+	)
 	if err != nil {
 		return nil, err
 	}
-	if claims, ok := token.Claims.(*JwtClaims); ok && token.Valid { // 校验token
+	if claims, ok := token.Claims.(*JwtClaims); ok && token.Valid {
 		return claims, nil
 	}
 	return nil, errors.New("invalid token")

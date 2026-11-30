@@ -9,12 +9,13 @@ import (
 )
 
 type User struct {
-	ID       int
-	Username string
-	Password string
-	Role     string
-	Nickname string
-	Avatar   string // 头像 URL（如 /avatars/admin_xxx.png），为空时前端显示首字母
+	ID           int
+	Username     string
+	Password     string
+	Role         string
+	Nickname     string
+	Avatar       string // 头像 URL（如 /avatars/admin_xxx.png），为空时前端显示首字母
+	TokenVersion int    // 登录态版本号：退出登录或修改密码时自增，使旧 JWT 立即失效
 }
 
 func isBcryptHash(s string) bool {
@@ -41,16 +42,60 @@ func (user *User) Create() error { // 创建用户
 	return DB.Create(user).Error
 }
 
-func (user *User) Set(UpdateUser *User) error { // 设置用户
-	u := *UpdateUser
-	if u.Password != "" {
-		hashed, err := hashPassword(u.Password)
+func (user *User) Set(UpdateUser *User) error { // 设置用户（修改账号或密码时自增 TokenVersion 使旧会话失效）
+	updates := map[string]interface{}{}
+	if UpdateUser.Username != "" {
+		updates["username"] = UpdateUser.Username
+	}
+	if UpdateUser.Password != "" {
+		hashed, err := hashPassword(UpdateUser.Password)
 		if err != nil {
 			return err
 		}
-		u.Password = hashed
+		updates["password"] = hashed
 	}
-	return DB.Where("username = ?", user.Username).Updates(&u).Error
+	if UpdateUser.Nickname != "" {
+		updates["nickname"] = UpdateUser.Nickname
+	}
+	if UpdateUser.Role != "" {
+		updates["role"] = UpdateUser.Role
+	}
+	if UpdateUser.Avatar != "" {
+		updates["avatar"] = UpdateUser.Avatar
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	if UpdateUser.Username != "" || UpdateUser.Password != "" {
+		var current User
+		if err := DB.Where("username = ?", user.Username).First(&current).Error; err == nil {
+			updates["token_version"] = current.TokenVersion + 1
+		}
+	}
+	return DB.Model(&User{}).Where("username = ?", user.Username).Updates(updates).Error
+}
+
+// BumpTokenVersion 自增指定用户的 TokenVersion，立即吊销其所有已签发 JWT
+func BumpTokenVersion(username string) error {
+	if DB == nil || username == "" {
+		return nil
+	}
+	var current User
+	if err := DB.Where("username = ?", username).First(&current).Error; err != nil {
+		return err
+	}
+	return DB.Model(&User{}).Where("id = ?", current.ID).Update("token_version", current.TokenVersion+1).Error
+}
+
+// IsDefaultPassword 判断账号是否仍在使用初始默认弱口令 admin / 123456
+func (user *User) IsDefaultPassword() bool {
+	if user.Username != "admin" {
+		return false
+	}
+	if isBcryptHash(user.Password) {
+		return bcrypt.CompareHashAndPassword([]byte(user.Password), []byte("123456")) == nil
+	}
+	return subtle.ConstantTimeCompare([]byte(user.Password), []byte("123456")) == 1
 }
 
 func (user *User) Verify() error { // 验证用户（兼容旧明文密码并自动升级为 bcrypt）

@@ -39,11 +39,12 @@ func UserMe(c *gin.Context) {
 	c.JSON(200, gin.H{
 		"code": "00000",
 		"data": gin.H{
-			"avatar":   user.Avatar,
-			"nickname": user.Nickname,
-			"userId":   user.ID,
-			"username": user.Username,
-			"roles":    []string{"ADMIN"},
+			"avatar":       user.Avatar,
+			"nickname":     user.Nickname,
+			"userId":       user.ID,
+			"username":     user.Username,
+			"roles":        []string{"ADMIN"},
+			"weakPassword": user.IsDefaultPassword(),
 		},
 		"msg": "获取用户信息成功",
 	})
@@ -136,7 +137,8 @@ func UserPages(c *gin.Context) {
 // 更新用户信息
 
 func UserSet(c *gin.Context) {
-	NewUsername := c.PostForm("username")
+	NewUsername := strings.TrimSpace(c.PostForm("username"))
+	OldPassword := c.PostForm("old_password")
 	NewPassword := c.PostForm("password")
 	if NewUsername == "" || NewPassword == "" {
 		c.JSON(400, gin.H{
@@ -145,7 +147,29 @@ func UserSet(c *gin.Context) {
 		})
 		return
 	}
+	if len(NewPassword) < 6 {
+		c.JSON(400, gin.H{
+			"code": "00001",
+			"msg":  "新密码长度不能少于 6 位",
+		})
+		return
+	}
+	if OldPassword == "" {
+		c.JSON(400, gin.H{
+			"code": "00001",
+			"msg":  "请输入当前密码进行验证",
+		})
+		return
+	}
 	username, _ := c.Get("username")
+	curUser := &models.User{Username: username.(string), Password: OldPassword}
+	if err := curUser.Verify(); err != nil {
+		c.JSON(400, gin.H{
+			"code": "00001",
+			"msg":  "当前密码不正确",
+		})
+		return
+	}
 	user := &models.User{Username: username.(string)}
 	err := user.Set(&models.User{
 		Username: NewUsername,
@@ -159,6 +183,7 @@ func UserSet(c *gin.Context) {
 		})
 		return
 	}
+	models.OpLogAdd("面板", "修改账号密码", NewUsername)
 	// 修改成功
 	c.JSON(200, gin.H{
 		"code": "00000",
