@@ -297,7 +297,74 @@ func ParseFile(name string) (TplStruct, error) {
 	return parsed, nil
 }
 
-// validateTpl 结构校验：重名组、规则目标缺失
+// SplitRuleParts 按顶层逗号拆分规则，自动忽略括号内嵌套的逗号（支持 AND/OR/NOT 逻辑规则）。
+// 若括号不匹配则返回 ok=false。
+func SplitRuleParts(rule string) ([]string, bool) {
+	var parts []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(rule); i++ {
+		switch rule[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return nil, false
+			}
+		case ',':
+			if depth == 0 {
+				parts = append(parts, strings.TrimSpace(rule[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	if depth != 0 {
+		return nil, false
+	}
+	parts = append(parts, strings.TrimSpace(rule[start:]))
+	return parts, true
+}
+
+// SplitRule 将单条 mihomo 规则拆分为 (类型, 内容, 目标策略, 附加参数, 是否合法)。
+// 支持标准规则（DOMAIN,a.com,DIRECT）、带 no-resolve 规则、MATCH 兜底规则及 AND/OR/NOT 逻辑规则。
+func SplitRule(rule string) (kind, body, target, extra string, ok bool) {
+	parts, balanced := SplitRuleParts(strings.TrimSpace(rule))
+	if !balanced || len(parts) < 2 {
+		return "", "", "", "", false
+	}
+	kind = strings.ToUpper(parts[0])
+	if kind == "" {
+		return "", "", "", "", false
+	}
+	if kind == "MATCH" {
+		if len(parts) != 2 || parts[1] == "" {
+			return "", "", "", "", false
+		}
+		return "MATCH", "", parts[1], "", true
+	}
+	if len(parts) < 3 {
+		return "", "", "", "", false
+	}
+	tail := parts[1:]
+	if len(tail) >= 3 && strings.EqualFold(tail[len(tail)-1], "no-resolve") {
+		extra = "no-resolve"
+		tail = tail[:len(tail)-1]
+	}
+	target = tail[len(tail)-1]
+	body = strings.Join(tail[:len(tail)-1], ",")
+	if body == "" || target == "" {
+		return "", "", "", "", false
+	}
+	if kind == "AND" || kind == "OR" || kind == "NOT" {
+		if !strings.HasPrefix(body, "(") || !strings.HasSuffix(body, ")") {
+			return "", "", "", "", false
+		}
+	}
+	return kind, body, target, extra, true
+}
+
+// validateTpl 结构校验：重名组、规则格式与目标缺失
 func validateTpl(s *TplStruct) []string {
 	var issues []string
 	seen := map[string]int{}
@@ -316,21 +383,16 @@ func validateTpl(s *TplStruct) []string {
 		names[g.Name] = true
 	}
 	for i, r := range s.Rules {
-		parts := strings.Split(r, ",")
-		if len(parts) < 2 {
+		kind, _, target, _, ok := SplitRule(r)
+		if !ok {
 			issues = append(issues, fmt.Sprintf("第 %d 条规则格式异常：%s", i+1, r))
 			continue
 		}
-		kind := strings.ToUpper(strings.TrimSpace(parts[0]))
 		if kind == "MATCH" {
-			if !names[strings.TrimSpace(parts[len(parts)-1])] {
-				issues = append(issues, fmt.Sprintf("第 %d 条 MATCH 目标不存在：%s", i+1, parts[len(parts)-1]))
+			if !names[target] {
+				issues = append(issues, fmt.Sprintf("第 %d 条 MATCH 目标不存在：%s", i+1, target))
 			}
 			continue
-		}
-		target := strings.TrimSpace(parts[len(parts)-1])
-		if target == "no-resolve" && len(parts) >= 3 {
-			target = strings.TrimSpace(parts[len(parts)-2])
 		}
 		if !names[target] {
 			issues = append(issues, fmt.Sprintf("第 %d 条规则目标组不存在：%s", i+1, target))

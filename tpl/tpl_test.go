@@ -93,3 +93,45 @@ func TestParseSaveRoundTrip(t *testing.T) {
 		t.Fatalf("删除后规则异常: %v", res3.Rules)
 	}
 }
+
+func TestSplitRuleLogicalAndValidate(t *testing.T) {
+	// 1. 逻辑规则 AND（带嵌套括号与逗号）
+	rule := "AND,((PROCESS-NAME,harbor.exe),(DOMAIN,api.github.com)),REJECT"
+	kind, body, target, extra, ok := SplitRule(rule)
+	if !ok {
+		t.Fatalf("expected logical rule to parse ok")
+	}
+	if kind != "AND" || body != "((PROCESS-NAME,harbor.exe),(DOMAIN,api.github.com))" || target != "REJECT" || extra != "" {
+		t.Fatalf("unexpected split: kind=%q body=%q target=%q extra=%q", kind, body, target, extra)
+	}
+
+	// 2. 逻辑规则 NOT / OR
+	k2, b2, t2, _, ok2 := SplitRule("NOT,((DOMAIN-SUFFIX,cn)),测试组")
+	if !ok2 || k2 != "NOT" || b2 != "((DOMAIN-SUFFIX,cn))" || t2 != "测试组" {
+		t.Fatalf("unexpected NOT split: ok=%v kind=%q body=%q target=%q", ok2, k2, b2, t2)
+	}
+
+	// 3. 带 no-resolve 的 IP-CIDR
+	k3, b3, t3, e3, ok3 := SplitRule("IP-CIDR,10.0.0.0/8,DIRECT,no-resolve")
+	if !ok3 || k3 != "IP-CIDR" || b3 != "10.0.0.0/8" || t3 != "DIRECT" || e3 != "no-resolve" {
+		t.Fatalf("unexpected IP-CIDR split: ok=%v kind=%q body=%q target=%q extra=%q", ok3, k3, b3, t3, e3)
+	}
+
+	// 4. 括号不匹配应拒绝
+	if _, _, _, _, ok := SplitRule("AND,((PROCESS-NAME,harbor.exe),(DOMAIN,api.github.com),REJECT"); ok {
+		t.Fatalf("expected unbalanced parens to fail")
+	}
+
+	// 5. validateTpl 应通过合法逻辑规则，拒绝不存在的目标组
+	s := &TplStruct{
+		Groups: []TplGroup{{Name: "测试组", Type: "select"}},
+		Rules:  []string{rule, "OR,((PROCESS-NAME,a.exe),(DOMAIN,b.com)),测试组", "MATCH,DIRECT"},
+	}
+	if issues := validateTpl(s); len(issues) != 0 {
+		t.Fatalf("expected no validation issues, got %v", issues)
+	}
+	s.Rules = append(s.Rules, "AND,((PROCESS-NAME,a.exe)),不存在的组")
+	if issues := validateTpl(s); len(issues) == 0 {
+		t.Fatalf("expected validation issue for missing target group")
+	}
+}

@@ -1139,6 +1139,55 @@ function tplTags(g) {
   return out;
 }
 
+/* 按顶层逗号拆分 mihomo 规则，忽略括号内逗号（支持 AND/OR/NOT 逻辑规则） */
+function splitRuleParts(r) {
+  var s = String(r == null ? '' : r).trim();
+  var parts = [], depth = 0, start = 0;
+  for (var i = 0; i < s.length; i++) {
+    var ch = s[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') {
+      depth--;
+      if (depth < 0) return { parts: [], balanced: false };
+    } else if (ch === ',' && depth === 0) {
+      parts.push(s.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (depth !== 0) return { parts: [], balanced: false };
+  parts.push(s.slice(start).trim());
+  return { parts: parts, balanced: true };
+}
+
+function parseRule(r) {
+  var sp = splitRuleParts(r);
+  if (!sp.balanced || sp.parts.length < 2) {
+    return { ok: false, kind: sp.parts[0] || '', body: '', target: '', extra: '' };
+  }
+  var kind = sp.parts[0] || '';
+  var upper = kind.toUpperCase();
+  if (upper === 'MATCH') {
+    var mt = sp.parts.length === 2 ? sp.parts[1] : '';
+    return { ok: !!mt, kind: kind, body: '', target: mt, extra: '' };
+  }
+  if (sp.parts.length < 3) {
+    return { ok: false, kind: kind, body: sp.parts[1] || '', target: '', extra: '' };
+  }
+  var tail = sp.parts.slice(1);
+  var extra = '';
+  if (tail.length >= 3 && tail[tail.length - 1].toLowerCase() === 'no-resolve') {
+    extra = 'no-resolve';
+    tail = tail.slice(0, tail.length - 1);
+  }
+  var target = tail[tail.length - 1] || '';
+  var body = tail.slice(0, tail.length - 1).join(',');
+  var ok = !!body && !!target;
+  if (ok && (upper === 'AND' || upper === 'OR' || upper === 'NOT')) {
+    if (body[0] !== '(' || body[body.length - 1] !== ')') ok = false;
+  }
+  return { ok: ok, kind: kind, body: body, target: target, extra: extra };
+}
+
 function renderTplEditor() {
   var t = tplState();
   var p = t.parsed || {};
@@ -1152,15 +1201,15 @@ function renderTplEditor() {
     else if (names[g.name]) issues.push('策略组重名：' + g.name);
     else names[g.name] = true;
   });
-  var exist = Object.assign({ DIRECT: 1, REJECT: 1 }, names);
+  var exist = Object.assign({ DIRECT: 1, REJECT: 1, 'REJECT-DROP': 1, PASS: 1, COMPATIBLE: 1 }, names);
   t.rules.forEach(function (r, i) {
-    var parts = String(r).split(',');
-    var target = parts[parts.length - 1];
-    if (target === 'no-resolve') target = parts[parts.length - 2];
-    if (parts[0] && parts[0].toUpperCase() === 'MATCH') {
-      if (!exist[target]) issues.push('第 ' + (i + 1) + ' 条 MATCH 目标不存在：' + target);
-    } else if (target && !exist[target] && target !== 'no-resolve') {
-      issues.push('第 ' + (i + 1) + ' 条规则目标组不存在：' + target);
+    var pr = parseRule(r);
+    if (!pr.ok) {
+      issues.push('第 ' + (i + 1) + ' 条规则格式异常：' + r);
+    } else if (pr.kind.toUpperCase() === 'MATCH') {
+      if (!exist[pr.target]) issues.push('第 ' + (i + 1) + ' 条 MATCH 目标不存在：' + pr.target);
+    } else if (!exist[pr.target]) {
+      issues.push('第 ' + (i + 1) + ' 条规则目标组不存在：' + pr.target);
     }
   });
   var chip = issues.length
@@ -1209,23 +1258,15 @@ function tplVizHtml(issues) {
   var pvMap = {};
   (t.providers || []).forEach(function (x) { pvMap[x.name] = x; });
   var ruleRows = t.rules.map(function (r, i) {
-    var parts = String(r).split(',');
-    var kind = parts[0] || '';
-    var tail = parts.slice(1);
-    var extra = '';
-    if (tail.length >= 2 && String(tail[tail.length - 1]).trim() === 'no-resolve') {
-      extra = 'no-resolve';
-      tail = tail.slice(0, tail.length - 1);
-    }
-    var target = tail.length ? tail[tail.length - 1] : '';
-    var body = tail.slice(0, tail.length - 1).join(',');
+    var pr = parseRule(r);
+    var kind = pr.kind, body = pr.body, target = pr.target, extra = pr.extra;
     var open = t.openRule === i;
     var pv = pvMap[body];
     var src = (pv && pv.url) ? pv.url : '';
     return '<tr class="tpl-r' + (open ? ' open' : '') + '" draggable="true" data-ri="' + i + '">' +
       '<td class="n"><span class="tpl-grip">⠿</span>' + (i + 1) + '</td>' +
       '<td><span class="tag">' + esc(kind) + '</span></td>' +
-      '<td class="m">' + esc(body || '—') +
+      '<td class="m" title="' + esc(body || '') + '">' + esc(body || '—') +
       (extra ? ' <span class="tag o">no-resolve</span>' : '') + '</td>' +
       '<td class="src">' + (src
         ? '<span class="mono" title="' + esc(src) + '">' + esc(src) + '</span>'
@@ -1271,16 +1312,8 @@ function tplGroupForm(g, i) {
 }
 
 function tplRuleForm(r, i) {
-  var parts = String(r).split(',');
-  var kind = parts[0] || '';
-  var tail = parts.slice(1);
-  var extra = '';
-  if (tail.length >= 2 && String(tail[tail.length - 1]).trim() === 'no-resolve') {
-    extra = 'no-resolve';
-    tail = tail.slice(0, tail.length - 1);
-  }
-  var target = tail.length ? tail[tail.length - 1] : '';
-  var body = tail.slice(0, tail.length - 1).join(',');
+  var pr = parseRule(r);
+  var kind = pr.kind, body = pr.body, target = pr.target, extra = pr.extra;
   var names = ['DIRECT', 'REJECT'];
   tplState().groups.forEach(function (g) { if (g.name) names.push(g.name); });
   var sel = '<select class="input" id="tpl-rule-target-' + i + '">' + names.map(function (n) {
@@ -1493,13 +1526,13 @@ function openAddRuleDlg() {
   var t = tplState();
   var names = ['DIRECT', 'REJECT'];
   t.groups.forEach(function (g) { if (g.name) names.push(g.name); });
-  var kindOpts = ['RULE-SET', 'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'IP-CIDR', 'GEOIP', 'GEOSITE', 'MATCH']
-    .map(function (k) { return '<option>' + k + '</option>'; }).join('');
+  var kindList = ['RULE-SET', 'DOMAIN', 'DOMAIN-SUFFIX', 'DOMAIN-KEYWORD', 'DOMAIN-REGEX', 'IP-CIDR', 'IP-CIDR6', 'GEOIP', 'GEOSITE', 'PROCESS-NAME', 'AND', 'OR', 'NOT', 'MATCH'];
+  var kindOpts = kindList.map(function (k) { return '<option>' + k + '</option>'; }).join('');
   var targetOpts = names.map(function (n) { return '<option>' + esc(n) + '</option>'; }).join('');
   dlgOpen('添加规则',
     '<div class="addrule-grid">' +
     '<label class="field"><span>规则类型</span><select id="ar-kind" class="input" style="width:100%">' + kindOpts + '</select></label>' +
-    '<label class="field"><span>内容（RULE-SET 名 / 域名 / IP）</span><input id="ar-body" class="input mono" placeholder="如 AI / telegram_domain"/></label>' +
+    '<label class="field"><span>内容（支持直接粘贴完整规则）</span><input id="ar-body" class="input mono" placeholder="如 AI / ((PROCESS-NAME,harbor.exe),(DOMAIN,api.github.com))"/></label>' +
     '<label class="field"><span>目标策略组</span><select id="ar-target" class="input" style="width:100%">' + targetOpts + '</select></label>' +
     '</div>' +
     '<div class="addrule-pv">' +
@@ -1512,13 +1545,26 @@ function openAddRuleDlg() {
     '<option>mrs</option><option>text</option><option>yaml</option></select></label>' +
     '<label class="fl"><span>刷新间隔（秒）</span><input id="ar-pv-interval" class="input" type="number" value="86400"/></label>' +
     '</div></div>' +
-    '<p class="pick-hint">规则默认插入到列表最上面（MATCH 兜底规则会追加到末尾）。</p>',
+    '<p class="pick-hint">支持 AND / OR / NOT 逻辑组合规则；直接粘贴整条规则（如 AND,((PROCESS-NAME,harbor.exe),(DOMAIN,api.github.com)),REJECT）会自动拆分填充。默认插入到列表最上面。</p>',
     '添加', async function () {
       var kind = $('#ar-kind').value.trim().toUpperCase();
       var body = $('#ar-body').value.trim();
       var target = $('#ar-target').value;
+      var extra = '';
+      // 若用户在内容框直接粘贴了整条完整规则，自动拆分
+      var maybe = parseRule(body);
+      if (maybe.ok && kindList.indexOf(maybe.kind.toUpperCase()) >= 0) {
+        kind = maybe.kind.toUpperCase();
+        body = maybe.body;
+        target = maybe.target;
+        extra = maybe.extra;
+      }
       if (kind !== 'MATCH' && !body) throw new Error('内容不能为空');
-      var rule = kind === 'MATCH' ? ('MATCH,' + target) : (kind + ',' + body + ',' + target);
+      if (kind === 'AND' || kind === 'OR' || kind === 'NOT') {
+        var check = parseRule(kind + ',' + body + ',' + target);
+        if (!check.ok) throw new Error('逻辑规则内容需用括号包裹且括号配对，如 ((PROCESS-NAME,harbor.exe),(DOMAIN,api.github.com))');
+      }
+      var rule = kind === 'MATCH' ? ('MATCH,' + target) : (kind + ',' + body + ',' + target + (extra ? ',' + extra : ''));
       if (kind === 'MATCH') t.rules.push(rule); // MATCH 为兜底规则，必须保持在末尾
       else t.rules.unshift(rule);
       if (kind === 'RULE-SET') {
@@ -1541,8 +1587,35 @@ function openAddRuleDlg() {
       renderTplEditor();
       toast('规则已添加，记得点击「保存模板」', true);
     }, { noFocus: false });
+  var kindSel = document.getElementById('ar-kind');
   var bodyInp = document.getElementById('ar-body');
-  if (bodyInp) bodyInp.focus();
+  var targetSel = document.getElementById('ar-target');
+  if (kindSel && bodyInp) {
+    kindSel.addEventListener('change', function () {
+      var k = kindSel.value;
+      if (k === 'AND' || k === 'OR' || k === 'NOT') {
+        bodyInp.placeholder = '如 ((PROCESS-NAME,harbor.exe),(DOMAIN,api.github.com))';
+      } else if (k === 'PROCESS-NAME') {
+        bodyInp.placeholder = '如 harbor.exe';
+      } else {
+        bodyInp.placeholder = '如 AI / ads.example.com / 10.0.0.0/8';
+      }
+    });
+    bodyInp.addEventListener('paste', function () {
+      setTimeout(function () {
+        var pr = parseRule(bodyInp.value.trim());
+        if (pr.ok && kindList.indexOf(pr.kind.toUpperCase()) >= 0) {
+          kindSel.value = pr.kind.toUpperCase();
+          bodyInp.value = pr.body;
+          if (targetSel && pr.target) {
+            var exists = Array.prototype.some.call(targetSel.options, function (o) { return o.value === pr.target; });
+            if (exists) targetSel.value = pr.target;
+          }
+        }
+      }, 0);
+    });
+    bodyInp.focus();
+  }
 }
 
 async function saveTplStruct() {

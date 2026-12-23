@@ -12,16 +12,17 @@ import (
 /* ---------------- 会话状态 ---------------- */
 
 type ruleSession struct {
-	Step    string   // add_body: 等待规则内容 / add_kind: 等待类型 / add_target: 等待目标 / confirm: 等待确认
-	File    string   // 目标模板文件
-	Body    string   // 规则内容
-	Kind    string   // 规则类型
-	Target  string   // 目标策略
-	Targets []string // 目标选择列表（回调里用下标）
-	MsgAsk    int64 // 「请发送规则」提示消息
-	MsgKind   int64 // 「选择规则类型」消息
-	MsgTarget int64 // 「选择目标策略组」消息
-	MsgConfirm int64 // 确认卡片消息
+	Step       string   // add_body: 等待规则内容 / add_kind: 等待类型 / add_target: 等待目标 / confirm: 等待确认
+	File       string   // 目标模板文件
+	Body       string   // 规则内容
+	Kind       string   // 规则类型
+	Target     string   // 目标策略
+	Extra      string   // 附加参数（如 no-resolve）
+	Targets    []string // 目标选择列表（回调里用下标）
+	MsgAsk     int64    // 「请发送规则」提示消息
+	MsgKind    int64    // 「选择规则类型」消息
+	MsgTarget  int64    // 「选择目标策略组」消息
+	MsgConfirm int64    // 确认卡片消息
 }
 
 // ruleCleanup 删除会话中所有中间提示消息（键盘随消息一起消失）
@@ -45,6 +46,7 @@ var (
 	ruleKinds = []string{
 		"DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN-REGEX",
 		"IP-CIDR", "IP-CIDR6", "GEOIP", "GEOSITE", "RULE-SET", "PROCESS-NAME",
+		"AND", "OR", "NOT",
 	}
 	builtinTargets = []string{"DIRECT", "REJECT"}
 )
@@ -170,6 +172,7 @@ func ruleAskBody(token string, chatID int64, messageID int64, file string) {
 	msgID := sendMessage(token, chatID,
 		"➕ 向模板「"+file+"」添加规则\n\n请发送规则，两种写法：\n"+
 			"① 完整格式：DOMAIN,ads.example.com,REJECT\n"+
+			"   逻辑规则：AND,((PROCESS-NAME,harbor.exe),(DOMAIN,api.github.com)),REJECT\n"+
 			"② 简写：只发内容，如 ads.example.com\n\n"+
 			"新规则将插入到列表最上面（MATCH 兜底规则自动追加到末尾）。", kb)
 	ruleMu.Lock()
@@ -186,33 +189,26 @@ func ruleHandleBody(token string, chatID int64, s *ruleSession, text string) {
 		return
 	}
 	deleteMessage(token, chatID, s.MsgAsk) // 清掉「请发送规则」提示
-	if strings.Contains(text, ",") {
-		parts := strings.Split(text, ",")
-		for i := range parts {
-			parts[i] = strings.TrimSpace(parts[i])
-		}
-		kind := strings.ToUpper(parts[0])
-		validKind := false
+	// 若以 "(" 开头且以 ")" 结尾，说明是逻辑规则条件体简写（内含逗号），直接走类型选择
+	isLogicalBodyShorthand := strings.HasPrefix(text, "(") && strings.HasSuffix(text, ")")
+	if strings.Contains(text, ",") && !isLogicalBodyShorthand {
+		kind, body, target, extra, ok := tpl.SplitRule(text)
+		validKind := kind == "MATCH"
 		for _, k := range ruleKinds {
 			if k == kind {
 				validKind = true
 				break
 			}
 		}
-		if kind == "MATCH" && len(parts) >= 2 {
-			s.Kind = "MATCH"
-			s.Target = parts[1]
-			ruleConfirm(token, chatID, s)
-			return
-		}
-		if !validKind || len(parts) < 3 {
+		if !ok || !validKind {
 			sendMessage(token, chatID,
-				"❌ 格式不正确。完整格式示例：\nDOMAIN,ads.example.com,REJECT\n\n或只发内容简写，如：ads.example.com", nil)
+				"❌ 格式不正确。完整格式示例：\nDOMAIN,ads.example.com,REJECT\nAND,((PROCESS-NAME,harbor.exe),(DOMAIN,api.github.com)),REJECT\n\n或只发内容简写，如：ads.example.com", nil)
 			return
 		}
 		s.Kind = kind
-		s.Body = parts[1]
-		s.Target = parts[2]
+		s.Body = body
+		s.Target = target
+		s.Extra = extra
 		ruleConfirm(token, chatID, s)
 		return
 	}
@@ -286,6 +282,9 @@ func ruleConfirm(token string, chatID int64, s *ruleSession) {
 		rule = "MATCH," + s.Target
 	} else {
 		rule = s.Kind + "," + s.Body + "," + s.Target
+		if s.Extra != "" {
+			rule += "," + s.Extra
+		}
 	}
 	pos := "插入到规则最上面"
 	if s.Kind == "MATCH" {
@@ -321,6 +320,9 @@ func ruleSave(token string, chatID int64) {
 		res.Rules = append(res.Rules, rule)
 	} else {
 		rule = s.Kind + "," + s.Body + "," + s.Target
+		if s.Extra != "" {
+			rule += "," + s.Extra
+		}
 		res.Rules = append([]string{rule}, res.Rules...)
 	}
 	if err := tpl.SaveStruct(s.File, res.Groups, res.Rules, res.Providers, "Telegram"); err != nil {
