@@ -39,6 +39,8 @@ type Config struct {
 	LatencyTestURL    string `yaml:"latency_test_url"`   // 延迟测试 URL
 	LatencyTimeoutMS  int    `yaml:"latency_timeout_ms"` // 延迟测试超时（毫秒）
 	GeoQueryURL       string `yaml:"geo_query_url"`      // IP 归属国查询地址（{ip} 占位）
+	SpeedDownloadURL  string `yaml:"speed_download_url"` // 下载测速 URL
+	SpeedUploadURL    string `yaml:"speed_upload_url"`   // 上传测速 URL
 }
 
 var comment string = `# jwt_secret: JWT密钥
@@ -167,6 +169,12 @@ func SetConfig(newCfg Config) {
 	}
 	if newCfg.GeoQueryURL != "" {
 		oldCfg.GeoQueryURL = newCfg.GeoQueryURL
+	}
+	if newCfg.SpeedDownloadURL != "" {
+		oldCfg.SpeedDownloadURL = newCfg.SpeedDownloadURL
+	}
+	if newCfg.SpeedUploadURL != "" {
+		oldCfg.SpeedUploadURL = newCfg.SpeedUploadURL
 	}
 	writeConfigLocked(oldCfg)
 }

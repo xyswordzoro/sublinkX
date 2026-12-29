@@ -23,10 +23,11 @@ func Nodes(r *gin.Engine) {
 		// Group.DELETE("/delete", api.GroupNodeDel) // 删除分组
 		// Group.POST("/update", api.GroupNodeUpdate) // 更新分组
 	}
-	// 延迟测试
+	// 延迟与速度测试
 	Lat := NodesGroup.Group("/latency")
 	{
-		Lat.POST("/test", api.NodeLatencyTest)       // 全量测速
+		Lat.POST("/test", api.NodeLatencyTest)       // 全量 TCP 延迟测速
+		Lat.POST("/speed", api.NodeSpeedTest)        // 单节点真代理测速（延迟+下载+上传）
 		Lat.GET("/settings", api.LatencySettingsGet) // 获取测速设置
 		Lat.POST("/settings", api.LatencySettingsSet) // 保存测速设置
 		Lat.POST("/geo", api.NodeGeoTest)             // 国家归属测试

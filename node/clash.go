@@ -85,8 +85,13 @@ func convertToInt(value interface{}) (int, error) {
 
 // EncodeClash 用于生成 Clash 配置文件
 func EncodeClash(urls []string, sqlconfig SqlConfig) ([]byte, error) {
-	// 传入urls，解析urls，生成proxys
-	// yamlfile 为模板文件
+	proxys := LinksToProxies(urls, sqlconfig)
+	// 生成Clash配置文件
+	return DecodeClash(proxys, sqlconfig.Clash)
+}
+
+// LinksToProxies 将多条分享链接解析为 Clash Proxy 列表
+func LinksToProxies(urls []string, sqlconfig SqlConfig) []Proxy {
 	var proxys []Proxy
 
 	for _, link := range urls {
@@ -366,8 +371,7 @@ func EncodeClash(urls []string, sqlconfig SqlConfig) ([]byte, error) {
 			proxys = append(proxys, anytlsproxy)
 		}
 	}
-	// 生成Clash配置文件
-	return DecodeClash(proxys, sqlconfig.Clash)
+	return proxys
 }
 
 // DecodeClash 用于解析 Clash 配置文件

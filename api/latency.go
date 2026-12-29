@@ -38,10 +38,24 @@ func LatencySettingsGet(c *gin.Context) {
 	if geoURL == "" {
 		geoURL = defaultGeoURL
 	}
+	dlURL := cfg.SpeedDownloadURL
+	if dlURL == "" {
+		dlURL = node.DefaultSpeedDownloadURL
+	}
+	ulURL := cfg.SpeedUploadURL
+	if ulURL == "" {
+		ulURL = node.DefaultSpeedUploadURL
+	}
 	c.JSON(200, gin.H{
 		"code": "00000",
-		"data": gin.H{"url": url, "timeout": timeout, "geoUrl": geoURL},
-		"msg":  "ok",
+		"data": gin.H{
+			"url":         url,
+			"timeout":     timeout,
+			"geoUrl":      geoURL,
+			"downloadUrl": dlURL,
+			"uploadUrl":   ulURL,
+		},
+		"msg": "ok",
 	})
 }
 
@@ -54,7 +68,15 @@ func LatencySettingsSet(c *gin.Context) {
 		return
 	}
 	geoURL := c.PostForm("geoUrl")
-	models.SetConfig(models.Config{LatencyTestURL: url, LatencyTimeoutMS: timeout, GeoQueryURL: geoURL})
+	dlURL := c.PostForm("downloadUrl")
+	ulURL := c.PostForm("uploadUrl")
+	models.SetConfig(models.Config{
+		LatencyTestURL:   url,
+		LatencyTimeoutMS: timeout,
+		GeoQueryURL:      geoURL,
+		SpeedDownloadURL: dlURL,
+		SpeedUploadURL:   ulURL,
+	})
 	models.OpLogAdd("面板", "修改测速设置", url+" / "+strconv.Itoa(timeout)+"ms")
 	c.JSON(200, gin.H{"code": "00000", "msg": "延迟设置已保存"})
 }
@@ -203,4 +225,58 @@ func NodeGeoTest(c *gin.Context) {
 	})
 	models.OpLogAdd("面板", "国家测试", fmt.Sprintf("%d/%d 已识别", found, len(nodes)))
 	c.JSON(200, gin.H{"code": "00000", "data": results, "msg": "ok"})
+}
+
+// NodeSpeedTest 对单个节点执行真实代理测速（延迟 + 下载 + 上传）
+func NodeSpeedTest(c *gin.Context) {
+	idStr := c.PostForm("id")
+	if idStr == "" {
+		idStr = c.Query("id")
+	}
+	id, err := strconv.Atoi(idStr)
+	if err != nil || id <= 0 {
+		c.JSON(400, gin.H{"code": "00001", "msg": "节点 ID 不合法"})
+		return
+	}
+	var nd models.Node
+	if err := models.DB.Where("id = ?", id).First(&nd).Error; err != nil {
+		c.JSON(404, gin.H{"code": "00001", "msg": "节点不存在"})
+		return
+	}
+	cfg := models.ReadConfig()
+	timeoutMS := cfg.LatencyTimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = 4000
+	}
+	res, err := node.RunNodeSpeedTest(c.Request.Context(), nd.Link, node.SpeedTestOptions{
+		LatencyURL:     cfg.LatencyTestURL,
+		LatencyTimeout: time.Duration(timeoutMS) * time.Millisecond,
+		DownloadURL:    cfg.SpeedDownloadURL,
+		UploadURL:      cfg.SpeedUploadURL,
+		TransferLimit:  12 * time.Second,
+	})
+	if err != nil {
+		c.JSON(400, gin.H{"code": "00001", "msg": err.Error()})
+		return
+	}
+	models.DB.Model(&models.Node{}).Where("id = ?", nd.ID).Updates(map[string]interface{}{
+		"latency":  res.Latency,
+		"download": res.Download,
+		"upload":   res.Upload,
+	})
+	if res.Latency < 0 {
+		models.OpLogAdd("面板", "节点测速", fmt.Sprintf("%s 超时/不可达", nd.Name))
+	} else {
+		models.OpLogAdd("面板", "节点测速", fmt.Sprintf("%s %dms ↓%.2fMB/s ↑%.2fMB/s", nd.Name, res.Latency, res.Download, res.Upload))
+	}
+	c.JSON(200, gin.H{
+		"code": "00000",
+		"data": gin.H{
+			"id":       nd.ID,
+			"latency":  res.Latency,
+			"download": res.Download,
+			"upload":   res.Upload,
+		},
+		"msg": "ok",
+	})
 }

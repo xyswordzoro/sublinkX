@@ -735,6 +735,13 @@ input[type="checkbox"]{ accent-color:var(--primary); width:15px; height:15px }
 }
 .nc-btn:hover{ color:var(--primary); border-color:var(--primary); background:var(--primary-soft) }
 .nc-btn.danger:hover{ color:var(--red); border-color:var(--red); background:var(--red-soft) }
+.nc-mid{ gap:8px; justify-content:space-between }
+.nc-spd{ font-size:11px; color:var(--muted); font-variant-numeric:tabular-nums; white-space:nowrap }
+.spd-badge{ display:inline-flex; align-items:center; gap:8px; font-size:11.5px; font-variant-numeric:tabular-nums; white-space:nowrap }
+.spd-dl{ color:var(--green); font-weight:600 }
+.spd-ul{ color:var(--blue); font-weight:600 }
+.is-busy svg{ animation:spin 1s linear infinite }
+@keyframes spin{ to{ transform:rotate(360deg) } }
 @media (hover:none){
   .nc-ops{ opacity:1 }
 }

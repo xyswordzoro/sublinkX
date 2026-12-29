@@ -721,17 +721,35 @@ function nodeCardLatency(v) {
   return '<span class="nc-lat ' + cls + '">' + v + 'ms</span>';
 }
 
+function fmtSpeedVal(v) {
+  if (!v) return '—';
+  if (v < 0) return '失败';
+  return Number(v).toFixed(1) + ' MB/s';
+}
+
+function speedBadgeHtml(n) {
+  var hasDl = n.Download && n.Download !== 0;
+  var hasUl = n.Upload && n.Upload !== 0;
+  if (!hasDl && !hasUl) return '<span class="dim">—</span>';
+  return '<span class="spd-badge"><span class="spd-dl">↓ ' + fmtSpeedVal(n.Download) + '</span>' +
+    '<span class="spd-ul">↑ ' + fmtSpeedVal(n.Upload) + '</span></span>';
+}
+
 function nodeCardHtml(n) {
   var flag = n.Country ? '<img class="nc-flag" src="https://flagcdn.com/w40/' + esc(n.Country.toLowerCase()) + '.png" alt="' + esc(n.Country) + '" title="' + esc(n.Country) + '" onerror="this.style.display=\'none\'"/>' : '';
+  var spd = (n.Download > 0 || n.Upload > 0)
+    ? '<span class="nc-spd">↓' + (n.Download > 0 ? Number(n.Download).toFixed(1) : '-') + ' ↑' + (n.Upload > 0 ? Number(n.Upload).toFixed(1) : '-') + ' MB/s</span>'
+    : '';
   return '<article class="node-card" data-id="' + n.ID + '">' +
     '<div class="nc-head">' +
       '<b class="nc-name" title="' + esc(n.Name || '(未命名)') + '">' + esc(n.Name || '(未命名)') + '</b>' +
       flag +
     '</div>' +
-    '<div class="nc-mid">' + nodeCardLatency(n.Latency) + '</div>' +
+    '<div class="nc-mid">' + nodeCardLatency(n.Latency) + spd + '</div>' +
     '<div class="nc-foot">' +
       '<span class="nc-proto">' + esc(nodeProtoMeta(n.Link)) + '</span>' +
       '<span class="nc-ops">' +
+        '<button class="nc-btn" data-act="speed" aria-label="单节点测速" title="测延迟/下载/上传">' + icon('zap', 13) + '</button>' +
         '<button class="nc-btn" data-act="copy" aria-label="复制链接" title="复制链接">' + icon('copy', 13) + '</button>' +
         '<button class="nc-btn" data-act="edit" aria-label="编辑" title="编辑">' + icon('edit', 13) + '</button>' +
         '<button class="nc-btn danger" data-act="del" aria-label="删除" title="删除">' + icon('trash', 13) + '</button>' +
@@ -742,9 +760,11 @@ function nodeCardHtml(n) {
 
 function nodeRowHtml(n) {
   return '<tr data-id="' + n.ID + '"><td><b>' + esc(n.Name || '(未命名)') + '</b></td><td>' + latencyBadge(n.Latency) +
+    '</td><td>' + speedBadgeHtml(n) +
     '</td><td><span class="mono truncate" title="' + esc(n.Link) + '">' + esc(n.Link) + '</span></td>' +
     '<td>' + geoBadge(n.Country) + '</td>' +
-    '<td class="ops"><button class="iconbtn sm" data-act="edit" aria-label="编辑">' + icon('edit', 14) +
+    '<td class="ops"><button class="iconbtn sm" data-act="speed" aria-label="测速" title="测延迟/下载/上传">' + icon('zap', 14) +
+    '</button><button class="iconbtn sm" data-act="edit" aria-label="编辑">' + icon('edit', 14) +
     '</button><button class="iconbtn sm danger" data-act="del" aria-label="删除">' + icon('trash', 14) + '</button></td></tr>';
 }
 
@@ -773,7 +793,7 @@ async function renderNodes() {
     '<button id="btn-add-node" class="btn btn-primary" type="button">' + icon('plus', 15) + '添加节点</button>' +
     '</div></div>' +
     '<section class="tile" id="node-table-wrap"' + (nodeView === 'card' ? ' hidden' : '') + '>' +
-      '<table class="table"><thead><tr><th>名称</th><th>延迟</th><th>链接</th><th>国家</th><th class="ops">操作</th></tr></thead>' +
+      '<table class="table"><thead><tr><th>名称</th><th>延迟</th><th>下载 / 上传</th><th>链接</th><th>国家</th><th class="ops">操作</th></tr></thead>' +
       '<tbody id="node-rows"></tbody></table>' +
       '<p id="node-empty" class="empty" hidden>暂无节点 · 点击右上角「添加节点」粘贴 ss:// vmess:// 等分享链接</p>' +
     '</section>' +
@@ -821,7 +841,9 @@ async function renderNodes() {
     if (!holder) return;
     var node = state.nodes.find(function (n) { return String(n.ID) === holder.dataset.id; });
     if (!node) return;
-    if (btn.dataset.act === 'copy') {
+    if (btn.dataset.act === 'speed') {
+      runNodeSpeedTest(node, btn, function () { drawRows($('#node-search').value); });
+    } else if (btn.dataset.act === 'copy') {
       copyText(node.Link || '');
     } else if (btn.dataset.act === 'edit') {
       openNodeEdit(node);
@@ -843,24 +865,52 @@ function openLatencySettings() {
   dlgOpen('测速设置',
     '<label class="field"><span>延迟测试 URL</span><input id="f-lat-url" class="input" placeholder="https://cp.cloudflare.com/generate_204"/></label>' +
     '<label class="field" style="margin-top:14px"><span>超时时间（毫秒，1-60000）</span><input id="f-lat-timeout" class="input" type="number" min="1" max="60000" value="3000"/></label>' +
+    '<label class="field" style="margin-top:14px"><span>下载测速 URL</span><input id="f-lat-dl" class="input mono" placeholder="https://speed.cloudflare.com/__down?bytes=10485760"/></label>' +
+    '<label class="field" style="margin-top:14px"><span>上传测速 URL</span><input id="f-lat-ul" class="input mono" placeholder="https://speed.cloudflare.com/__up"/></label>' +
     '<label class="field" style="margin-top:14px"><span>IP 查询地址（{ip} 占位，返回含 countryCode 的 JSON）</span><input id="f-lat-geo" class="input mono" placeholder="http://ip-api.com/json/{ip}?fields=countryCode"/></label>' +
-    '<p class="pick-hint">国家测试通过节点服务器的 IP 归属查询显示国旗。</p>',
+    '<p class="pick-hint">国家测试通过节点服务器的 IP 归属查询显示国旗；单节点测速通过内置 mihomo 代理实测延迟、下载与上传。</p>',
     '保存', async function () {
       await api('/api/v1/nodes/latency/settings', {
         method: 'POST',
         form: {
           url: $('#f-lat-url').value.trim(),
           timeout: $('#f-lat-timeout').value,
+          downloadUrl: $('#f-lat-dl').value.trim(),
+          uploadUrl: $('#f-lat-ul').value.trim(),
           geoUrl: $('#f-lat-geo').value.trim()
         }
       });
       toast('测速设置已保存', true);
     }, { noFocus: true });
   api('/api/v1/nodes/latency/settings').then(function (d) {
-    $('#f-lat-url').value = d.data.url;
-    $('#f-lat-timeout').value = d.data.timeout;
-    $('#f-lat-geo').value = d.data.geoUrl;
+    $('#f-lat-url').value = d.data.url || '';
+    $('#f-lat-timeout').value = d.data.timeout || 3000;
+    $('#f-lat-dl').value = d.data.downloadUrl || '';
+    $('#f-lat-ul').value = d.data.uploadUrl || '';
+    $('#f-lat-geo').value = d.data.geoUrl || '';
   }).catch(function () {});
+}
+
+async function runNodeSpeedTest(node, btn, onDone) {
+  if (btn) { btn.disabled = true; btn.classList.add('is-busy'); }
+  toast('正在测速「' + (node.Name || node.ID) + '」（延迟 / 下载 / 上传）…', true);
+  try {
+    var d = await api('/api/v1/nodes/latency/speed', { method: 'POST', form: { id: node.ID } });
+    var res = d.data || {};
+    node.Latency = res.latency;
+    node.Download = res.download;
+    node.Upload = res.upload;
+    if (res.latency < 0) {
+      toast('测速完成：节点超时或不可达', false);
+    } else {
+      toast('测速完成：' + res.latency + 'ms · ↓' + fmtSpeedVal(res.download) + ' · ↑' + fmtSpeedVal(res.upload), true);
+    }
+    if (onDone) onDone();
+  } catch (e) {
+    toast('测速失败：' + e.message, false);
+  } finally {
+    if (btn) { btn.disabled = false; btn.classList.remove('is-busy'); }
+  }
 }
 
 async function runGeoTest() {
