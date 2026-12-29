@@ -14,6 +14,8 @@ WORKDIR /app
 ENV TZ=Asia/Shanghai
 
 # 安装 ca-certificates 与内置 mihomo 测速内核
+# 可选覆盖版本：docker build --build-arg MIHOMO_VERSION=v1.19.36
+ARG MIHOMO_VERSION=""
 RUN apk add --no-cache ca-certificates curl gzip && \
     ARCH="${TARGETARCH:-amd64}" && \
     case "$ARCH" in \
@@ -21,8 +23,13 @@ RUN apk add --no-cache ca-certificates curl gzip && \
       arm64) M_ARCH="linux-arm64" ;; \
       *) M_ARCH="linux-amd64-v1" ;; \
     esac && \
-    TAG=$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | sed -n 's/.*"tag_name": "\([^"]*\)".*/\1/p' | head -n1) && \
-    curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${TAG}/mihomo-${M_ARCH}-${TAG}.gz" -o /tmp/mihomo.gz && \
+    TAG="${MIHOMO_VERSION}"; \
+    if [ -z "$TAG" ]; then \
+      TAG=$(curl -fsSLI --retry 3 -o /dev/null -w '%{url_effective}' https://github.com/MetaCubeX/mihomo/releases/latest | sed 's#.*/##'); \
+    fi; \
+    if [ -z "$TAG" ]; then echo "无法获取 mihomo 最新版本"; exit 1; fi; \
+    echo "Installing mihomo ${TAG} (${M_ARCH})"; \
+    curl -fsSL --retry 3 "https://github.com/MetaCubeX/mihomo/releases/download/${TAG}/mihomo-${M_ARCH}-${TAG}.gz" -o /tmp/mihomo.gz && \
     gzip -d /tmp/mihomo.gz && mv /tmp/mihomo /usr/local/bin/mihomo && chmod +x /usr/local/bin/mihomo && \
     apk del curl gzip
 
