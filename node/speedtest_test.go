@@ -19,7 +19,7 @@ func TestBuildSpeedtestConfigAndMissingMihomo(t *testing.T) {
 		t.Fatalf("buildSpeedtestConfig failed: %v", err)
 	}
 	cfg := string(cfgBytes)
-	if !strings.Contains(cfg, "mixed-port: 17890") || !strings.Contains(cfg, "MATCH,HK-Test") {
+	if !strings.Contains(cfg, "mixed-port: 17890") || !strings.Contains(cfg, "MATCH,speedtest-node") {
 		t.Fatalf("unexpected speedtest config:\n%s", cfg)
 	}
 

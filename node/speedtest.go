@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -73,32 +76,56 @@ func freeLocalPort() (int, error) {
 
 // buildSpeedtestConfig 生成仅包含单个节点的最小 mihomo 配置
 func buildSpeedtestConfig(port int, p Proxy) ([]byte, error) {
-	if p.Name == "" {
-		p.Name = "speedtest-node"
-	}
+	// 固定使用安全名称，避免节点名中的逗号/特殊字符破坏 MATCH 规则
+	p.Name = "speedtest-node"
 	cfg := map[string]interface{}{
 		"mixed-port": port,
 		"allow-lan":  false,
 		"mode":       "rule",
-		"log-level":  "silent",
+		"log-level":  "warning",
 		"ipv6":       false,
 		"proxies":    []Proxy{p},
-		"rules":      []string{"MATCH," + p.Name},
+		"rules":      []string{"MATCH,speedtest-node"},
 	}
 	return yaml.Marshal(cfg)
 }
 
-func waitPortReady(addr string, timeout time.Duration) bool {
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.TrimSpace(s.buf.String())
+}
+
+func waitPortReadyOrExit(addr string, timeout time.Duration, exitCh <-chan error) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
+		select {
+		case err := <-exitCh:
+			if err != nil {
+				return fmt.Errorf("mihomo 进程异常退出: %w", err)
+			}
+			return errors.New("mihomo 进程提前退出")
+		default:
+		}
 		conn, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
 		if err == nil {
 			conn.Close()
-			return true
+			return nil
 		}
 		time.Sleep(80 * time.Millisecond)
 	}
-	return false
+	return errors.New("mihomo 代理端口启动超时")
 }
 
 type zeroReader struct {
@@ -152,18 +179,28 @@ func RunNodeSpeedTest(ctx context.Context, link string, opts SpeedTestOptions) (
 
 	cmdCtx, cancelCmd := context.WithCancel(ctx)
 	defer cancelCmd()
+	var outBuf syncBuffer
 	cmd := exec.CommandContext(cmdCtx, bin, "-d", tmpDir, "-f", cfgPath)
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &outBuf
 	if err := cmd.Start(); err != nil {
 		return SpeedTestResult{}, fmt.Errorf("启动 mihomo 失败: %w", err)
 	}
+	exitCh := make(chan error, 1)
+	go func() {
+		exitCh <- cmd.Wait()
+	}()
 	defer func() {
 		cancelCmd()
-		_ = cmd.Wait()
+		<-exitCh
 	}()
 
 	proxyAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	if !waitPortReady(proxyAddr, 4*time.Second) {
-		return SpeedTestResult{}, errors.New("mihomo 代理端口启动超时")
+	if err := waitPortReadyOrExit(proxyAddr, 6*time.Second, exitCh); err != nil {
+		if msg := outBuf.String(); msg != "" {
+			return SpeedTestResult{}, fmt.Errorf("%v (%s)", err, msg)
+		}
+		return SpeedTestResult{}, err
 	}
 
 	proxyURL, _ := url.Parse("http://" + proxyAddr)
