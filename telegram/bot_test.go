@@ -1,6 +1,12 @@
 package telegram
 
-import "testing"
+import (
+	"strconv"
+	"strings"
+	"testing"
+
+	"sublink/models"
+)
 
 func TestNormalizeServerHost(t *testing.T) {
 	cases := []struct {
@@ -17,5 +23,102 @@ func TestNormalizeServerHost(t *testing.T) {
 		if got := normalizeServerHost(c.in); got != c.want {
 			t.Errorf("normalizeServerHost(%q) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+func TestSplitCommand(t *testing.T) {
+	cases := []struct {
+		text, cmd, arg string
+	}{
+		{"/speed", "speed", ""},
+		{"/speed HK-01", "speed", "HK-01"},
+		{"/speed@MyBot HK 01", "speed", "HK 01"},
+		{"/ADD@bot anytls://x", "add", "anytls://x"},
+		{"/rule e2e.yaml", "rule", "e2e.yaml"},
+		{"/speedy", "speedy", ""}, // 不应被当成 /speed
+		{"anytls://host:443#n", "", ""},
+		{"plain text", "", ""},
+		{"/help", "help", ""},
+	}
+	for _, c := range cases {
+		cmd, arg := splitCommand(c.text)
+		if cmd != c.cmd || arg != c.arg {
+			t.Errorf("splitCommand(%q) = (%q,%q), want (%q,%q)", c.text, cmd, arg, c.cmd, c.arg)
+		}
+	}
+}
+
+func TestStoredResultFormatting(t *testing.T) {
+	if got := fmtStoredLatency(0); got != "未测速" {
+		t.Errorf("latency 0 => %q", got)
+	}
+	if got := fmtStoredLatency(-1); got != "超时" {
+		t.Errorf("latency -1 => %q", got)
+	}
+	if got := fmtStoredLatency(123); got != "123 ms" {
+		t.Errorf("latency 123 => %q", got)
+	}
+	if got := fmtStoredSpeed(0); got != "未测速" {
+		t.Errorf("speed 0 => %q", got)
+	}
+	if got := fmtStoredSpeed(-1); got != "失败" {
+		t.Errorf("speed -1 => %q", got)
+	}
+	if got := fmtStoredSpeed(2.5); got != "2.50 MB/s" {
+		t.Errorf("speed 2.5 => %q", got)
+	}
+}
+
+func TestKeyboardTruncation(t *testing.T) {
+	nodes := make([]models.Node, maxKeyboardNodes+5)
+	for i := range nodes {
+		nodes[i] = models.Node{ID: i + 1, Name: strings.Repeat("节点", 20)}
+	}
+	rows := buildNodeRows(nodes, "sp:", "⚡ ")
+	count := 0
+	for _, row := range rows {
+		for _, btn := range row {
+			count++
+			if len([]rune(btn["text"])) > maxButtonRunes+2 { // 前缀 + 截断省略号
+				t.Errorf("按钮文本过长: %q", btn["text"])
+			}
+		}
+	}
+	if count != maxKeyboardNodes {
+		t.Fatalf("应截断为 %d 个按钮，实际 %d", maxKeyboardNodes, count)
+	}
+}
+
+func TestClipMessage(t *testing.T) {
+	if got := clipMessage("short"); got != "short" {
+		t.Errorf("短文本不应被改写: %q", got)
+	}
+	long := strings.Repeat("a", maxMessageRunes+100)
+	got := clipMessage(long)
+	if !strings.HasSuffix(got, "已截断）") {
+		t.Errorf("长文本应追加截断提示")
+	}
+	// 不截断 HTML 实体中间
+	withEntity := strings.Repeat("a", maxMessageRunes-2) + "&amp;tail"
+	got = clipMessage(withEntity)
+	if strings.Contains(got, "&a") || strings.HasSuffix(strings.Split(got, "\n\n")[0], "&") {
+		t.Errorf("不应在 HTML 实体中间截断: %q", got[len(got)-30:])
+	}
+}
+
+func TestDelCallbackSingleQuery(t *testing.T) {
+	defer setupTestDB(t)()
+
+	link := "anytls://secret@3.3.3.3:8443?sni=c.com#DEL-TEST"
+	handleUpdate("fake-token", msgUpdate(991001, link))
+	nodes, err := models.GetNodeList()
+	if err != nil || len(nodes) != 1 {
+		t.Fatalf("准备节点失败: %v %+v", err, nodes)
+	}
+	id := int(nodes[0].ID)
+	handleCallback("fake-token", 12345, 100, "cb-del", "del:"+strconv.Itoa(id))
+	after, _ := models.GetNodeList()
+	if len(after) != 0 {
+		t.Fatalf("删除回调后仍有节点: %+v", after)
 	}
 }

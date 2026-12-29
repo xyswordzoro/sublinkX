@@ -17,9 +17,9 @@ ENV TZ=Asia/Shanghai
 RUN apk add --no-cache ca-certificates curl gzip && \
     ARCH="${TARGETARCH:-amd64}" && \
     case "$ARCH" in \
-      amd64) M_ARCH="linux-amd64" ;; \
+      amd64) M_ARCH="linux-amd64-v1" ;; \
       arm64) M_ARCH="linux-arm64" ;; \
-      *) M_ARCH="linux-amd64" ;; \
+      *) M_ARCH="linux-amd64-v1" ;; \
     esac && \
     TAG=$(curl -fsSL https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | sed -n 's/.*"tag_name": "\([^"]*\)".*/\1/p' | head -n1) && \
     curl -fsSL "https://github.com/MetaCubeX/mihomo/releases/download/${TAG}/mihomo-${M_ARCH}-${TAG}.gz" -o /tmp/mihomo.gz && \

@@ -259,11 +259,9 @@ func NodeSpeedTest(c *gin.Context) {
 		c.JSON(400, gin.H{"code": "00001", "msg": err.Error()})
 		return
 	}
-	models.DB.Model(&models.Node{}).Where("id = ?", nd.ID).Updates(map[string]interface{}{
-		"latency":  res.Latency,
-		"download": res.Download,
-		"upload":   res.Upload,
-	})
+	if err := nd.SetSpeedResult(res.Latency, res.Download, res.Upload); err != nil {
+		models.OpLogAdd("系统", "节点测速", fmt.Sprintf("保存 %s 测速结果失败: %s", nd.Name, err.Error()))
+	}
 	if res.Latency < 0 {
 		models.OpLogAdd("面板", "节点测速", fmt.Sprintf("%s 超时/不可达", nd.Name))
 	} else {

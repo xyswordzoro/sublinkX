@@ -25,7 +25,20 @@ const (
 	DefaultSpeedDownloadURL = "https://speed.cloudflare.com/__down?bytes=10485760"
 	DefaultSpeedUploadURL   = "https://speed.cloudflare.com/__up"
 	defaultUploadBytes      = 5 * 1024 * 1024
+	maxConcurrentSpeedTests = 3
 )
+
+// speedSem 限制同时运行的测速任务数量，避免大量 mihomo 进程耗尽资源
+var speedSem = make(chan struct{}, maxConcurrentSpeedTests)
+
+func acquireSpeedSlot(ctx context.Context) (func(), error) {
+	select {
+	case speedSem <- struct{}{}:
+		return func() { <-speedSem }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("测速任务繁忙，请稍后重试: %w", ctx.Err())
+	}
+}
 
 // SpeedTestOptions 单节点测速参数
 type SpeedTestOptions struct {
@@ -107,15 +120,24 @@ func (s *syncBuffer) String() string {
 	return strings.TrimSpace(s.buf.String())
 }
 
-func waitPortReadyOrExit(addr string, timeout time.Duration, exitCh <-chan error) error {
+// exitState 记录 mihomo 进程退出状态；done 在 Wait 返回后关闭，
+// 关闭后再读取 err 是安全的（channel 关闭提供 happens-before 保证）。
+type exitState struct {
+	done chan struct{}
+	err  error
+}
+
+func waitPortReadyOrExit(addr string, timeout time.Duration, ctx context.Context, proc *exitState) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		select {
-		case err := <-exitCh:
-			if err != nil {
-				return fmt.Errorf("mihomo 进程异常退出: %w", err)
+		case <-proc.done:
+			if proc.err != nil {
+				return fmt.Errorf("mihomo 进程异常退出: %w", proc.err)
 			}
 			return errors.New("mihomo 进程提前退出")
+		case <-ctx.Done():
+			return fmt.Errorf("测速已取消: %w", ctx.Err())
 		default:
 		}
 		conn, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
@@ -123,7 +145,11 @@ func waitPortReadyOrExit(addr string, timeout time.Duration, exitCh <-chan error
 			conn.Close()
 			return nil
 		}
-		time.Sleep(80 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("测速已取消: %w", ctx.Err())
+		case <-time.After(80 * time.Millisecond):
+		}
 	}
 	return errors.New("mihomo 代理端口启动超时")
 }
@@ -150,6 +176,14 @@ func RunNodeSpeedTest(ctx context.Context, link string, opts SpeedTestOptions) (
 	if bin == "" {
 		return SpeedTestResult{}, errors.New("未找到 mihomo 内核可执行文件（需安装 mihomo 或使用官方 Docker 镜像）")
 	}
+	if err := ctx.Err(); err != nil {
+		return SpeedTestResult{}, fmt.Errorf("测速已取消: %w", err)
+	}
+	release, err := acquireSpeedSlot(ctx)
+	if err != nil {
+		return SpeedTestResult{}, err
+	}
+	defer release()
 
 	proxies := LinksToProxies([]string{link}, SqlConfig{Udp: true})
 	if len(proxies) == 0 {
@@ -186,17 +220,18 @@ func RunNodeSpeedTest(ctx context.Context, link string, opts SpeedTestOptions) (
 	if err := cmd.Start(); err != nil {
 		return SpeedTestResult{}, fmt.Errorf("启动 mihomo 失败: %w", err)
 	}
-	exitCh := make(chan error, 1)
+	proc := &exitState{done: make(chan struct{})}
 	go func() {
-		exitCh <- cmd.Wait()
+		proc.err = cmd.Wait()
+		close(proc.done)
 	}()
 	defer func() {
 		cancelCmd()
-		<-exitCh
+		<-proc.done
 	}()
 
 	proxyAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	if err := waitPortReadyOrExit(proxyAddr, 6*time.Second, exitCh); err != nil {
+	if err := waitPortReadyOrExit(proxyAddr, 6*time.Second, ctx, proc); err != nil {
 		if msg := outBuf.String(); msg != "" {
 			return SpeedTestResult{}, fmt.Errorf("%v (%s)", err, msg)
 		}
@@ -210,6 +245,7 @@ func RunNodeSpeedTest(ctx context.Context, link string, opts SpeedTestOptions) (
 		TLSHandshakeTimeout: 6 * time.Second,
 	}
 	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
 
 	if opts.LatencyURL == "" {
 		opts.LatencyURL = "https://cp.cloudflare.com/generate_204"
@@ -227,55 +263,84 @@ func RunNodeSpeedTest(ctx context.Context, link string, opts SpeedTestOptions) (
 		opts.TransferLimit = 10 * time.Second
 	}
 
+	failed := SpeedTestResult{Latency: -1, Download: -1, Upload: -1}
+
 	// 1. 真实代理延迟（HTTP 204）
-	latClient := &http.Client{Transport: transport, Timeout: opts.LatencyTimeout}
-	t0 := time.Now()
-	resp, err := latClient.Get(opts.LatencyURL)
+	latCtx, latCancel := context.WithTimeout(ctx, opts.LatencyTimeout)
+	defer latCancel()
+	latReq, err := http.NewRequestWithContext(latCtx, http.MethodGet, opts.LatencyURL, nil)
 	if err != nil {
-		return SpeedTestResult{Latency: -1, Download: -1, Upload: -1}, nil
+		return failed, nil
+	}
+	t0 := time.Now()
+	resp, err := client.Do(latReq)
+	if err != nil {
+		if ctx.Err() != nil {
+			return SpeedTestResult{}, fmt.Errorf("测速已取消: %w", ctx.Err())
+		}
+		return failed, nil
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return SpeedTestResult{Latency: -1, Download: -1, Upload: -1}, nil
+		return failed, nil
 	}
 	res := SpeedTestResult{
 		Latency: int(math.Max(1, float64(time.Since(t0).Milliseconds()))),
 	}
 
 	// 2. 下载测速
-	dlClient := &http.Client{Transport: transport, Timeout: opts.TransferLimit}
-	dlStart := time.Now()
-	dlResp, err := dlClient.Get(opts.DownloadURL)
+	dlCtx, dlCancel := context.WithTimeout(ctx, opts.TransferLimit)
+	defer dlCancel()
+	dlReq, err := http.NewRequestWithContext(dlCtx, http.MethodGet, opts.DownloadURL, nil)
 	if err != nil {
 		res.Download = -1
 	} else {
-		n, _ := io.Copy(io.Discard, io.LimitReader(dlResp.Body, 64<<20))
-		dlResp.Body.Close()
-		elapsed := time.Since(dlStart).Seconds()
-		if n > 0 && elapsed > 0 {
-			res.Download = round2(float64(n) / elapsed / (1024 * 1024))
-		} else {
+		dlStart := time.Now()
+		dlResp, err := client.Do(dlReq)
+		if err != nil {
+			if ctx.Err() != nil {
+				return SpeedTestResult{}, fmt.Errorf("测速已取消: %w", ctx.Err())
+			}
 			res.Download = -1
+		} else {
+			n, _ := io.Copy(io.Discard, io.LimitReader(dlResp.Body, 64<<20))
+			dlResp.Body.Close()
+			if ctx.Err() != nil {
+				return SpeedTestResult{}, fmt.Errorf("测速已取消: %w", ctx.Err())
+			}
+			elapsed := time.Since(dlStart).Seconds()
+			if dlResp.StatusCode < 400 && n > 0 && elapsed > 0 {
+				res.Download = round2(float64(n) / elapsed / (1024 * 1024))
+			} else {
+				res.Download = -1
+			}
 		}
 	}
 
 	// 3. 上传测速
-	ulClient := &http.Client{Transport: transport, Timeout: opts.TransferLimit}
-	ulStart := time.Now()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, opts.UploadURL, &zeroReader{remaining: defaultUploadBytes})
+	ulCtx, ulCancel := context.WithTimeout(ctx, opts.TransferLimit)
+	defer ulCancel()
+	ulReq, err := http.NewRequestWithContext(ulCtx, http.MethodPost, opts.UploadURL, &zeroReader{remaining: defaultUploadBytes})
 	if err != nil {
 		res.Upload = -1
 		return res, nil
 	}
-	req.ContentLength = defaultUploadBytes
-	req.Header.Set("Content-Type", "application/octet-stream")
-	ulResp, err := ulClient.Do(req)
+	ulReq.ContentLength = defaultUploadBytes
+	ulReq.Header.Set("Content-Type", "application/octet-stream")
+	ulStart := time.Now()
+	ulResp, err := client.Do(ulReq)
 	if err != nil {
+		if ctx.Err() != nil {
+			return SpeedTestResult{}, fmt.Errorf("测速已取消: %w", ctx.Err())
+		}
 		res.Upload = -1
 	} else {
 		_, _ = io.Copy(io.Discard, io.LimitReader(ulResp.Body, 4096))
 		ulResp.Body.Close()
+		if ctx.Err() != nil {
+			return SpeedTestResult{}, fmt.Errorf("测速已取消: %w", ctx.Err())
+		}
 		elapsed := time.Since(ulStart).Seconds()
 		if ulResp.StatusCode < 400 && elapsed > 0 {
 			res.Upload = round2(float64(defaultUploadBytes) / elapsed / (1024 * 1024))

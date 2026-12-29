@@ -44,10 +44,10 @@
 - 🌐 **协议支持**：ss / ssr / vmess / vless / trojan / hysteria / hysteria2 / tuic / **anytls**
 - 📡 **订阅下发**：v2ray base64 通用格式、Clash（mihomo）、Surge，客户端 UA 自动识别，也可用 `&client=clash|surge` 强制指定
 - 🧩 **模板可视化编辑器**：mihomo YAML 结构化编辑 —— 策略组卡片式增删改、拖拽排序、规则表格（含来源 URL 与 `rule-providers` 定义编辑）、实时校验、原始 YAML 兜底，保存时保留 dns/tun/注释等其余配置
-- ⏱ **节点延迟测速**：彩色延迟徽章（≤300ms 绿 / ≤800ms 橙 / 超时红），可自定义测速 URL 与超时时间
+- ⏱ **节点延迟与真实测速**：TCP 握手延迟徽章（≤300ms 绿 / ≤800ms 橙 / 超时红）与单节点真实代理测速（基于内置 mihomo 实测延迟、下载、上传），测速 URL 与超时时间可自定义
 - 🌍 **节点国家识别**：并发查询节点服务器 IP 归属国，表格显示真实国旗
 - 📋 **模板 filter 保护**：仅含 DIRECT/REJECT 的策略组自动跳过节点注入，正则筛选不被污染
-- 🤖 **Telegram Bot**：`/add` 添加节点（同名自动替换）、`/list` 节点列表、`/test` 连通性测试（TCP 并发探测）、`/del` 点击删除、`/sub` 获取订阅链接
+- 🤖 **Telegram Bot**：`/add` 添加节点（同名自动替换）、`/list` 节点列表、`/test` 连通性测试（TCP 并发探测）、`/speed` 单节点真实测速（延迟/下载/上传）、`/del` 点击删除、`/sub` 获取订阅链接
 - 🖼 **用户头像**：头像上传，全界面同步显示
 - 📝 **操作日志**：面板 / Telegram / 系统三个来源的关键操作全程留痕
 - 🐳 **Docker 支持**：多架构镜像（amd64 / arm64 / armv7），GitHub Actions 自动构建发布
@@ -135,6 +135,10 @@ telegram_bot_token: ""
 telegram_chat_id: 0
 telegram_server_host: ""
 telegram_proxy: ""
+latency_test_url: ""
+latency_timeout_ms: 4000
+speed_download_url: ""
+speed_upload_url: ""
 ```
 
 ## 🛠 技术栈

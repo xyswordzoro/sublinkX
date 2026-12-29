@@ -113,11 +113,11 @@ func renderRuleFiles(token string, chatID int64, messageID int64) {
 }
 
 func sendOrEdit(token string, chatID int64, messageID int64, text string, kb map[string]interface{}) {
-	if messageID > 0 {
-		editMessage(token, chatID, messageID, text, kb)
-	} else {
-		sendMessage(token, chatID, text, kb)
+	// 原消息不存在/无法编辑时退回发送新消息，避免结果静默丢失
+	if messageID > 0 && editMessage(token, chatID, messageID, text, kb) {
+		return
 	}
+	sendMessage(token, chatID, text, kb)
 }
 
 var (

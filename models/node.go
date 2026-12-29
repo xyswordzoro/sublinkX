@@ -155,6 +155,18 @@ func (n *Node) AddOrReplace() (bool, error) {
 	return added, nil
 }
 
+// SetSpeedResult 保存单节点真实测速结果（延迟毫秒 / 下载与上传 MB/s，-1 表示失败）
+func (n *Node) SetSpeedResult(latency int, download, upload float64) error {
+	if DB == nil {
+		return errors.New("数据库未初始化")
+	}
+	return DB.Model(&Node{}).Where("id = ?", n.ID).Updates(map[string]interface{}{
+		"latency":  latency,
+		"download": download,
+		"upload":   upload,
+	}).Error
+}
+
 // BindToAllSubs 将节点关联到全部订阅（订阅自动包含全部节点）
 func (n *Node) BindToAllSubs() error {
 	var subs []Subcription

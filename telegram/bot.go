@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"context"
 	"crypto/md5"
 	"encoding/json"
 	"fmt"
@@ -29,6 +30,9 @@ var (
 
 	seenMu  sync.Mutex
 	seenIDs = map[int64]bool{} // 已处理的 update_id，防止重复回复
+
+	speedRunMu  sync.Mutex
+	speedRunIDs = map[int]bool{} // 正在测速的节点 ID，避免重复触发并发生成多个 mihomo 进程
 )
 
 // maxUpdateAge 超过此时间的历史消息不再回复（切换 bot / 长时间停机后避免旧消息刷屏）
@@ -96,6 +100,7 @@ var botCommands = []map[string]string{
 	{"command": "add", "description": "添加节点（同名自动替换）"},
 	{"command": "list", "description": "节点列表"},
 	{"command": "test", "description": "测试节点连通性"},
+	{"command": "speed", "description": "单节点真实测速（延迟/下载/上传）"},
 	{"command": "del", "description": "删除节点"},
 	{"command": "sub", "description": "获取订阅链接"},
 	{"command": "rule", "description": "模板规则管理"},
@@ -288,7 +293,7 @@ func deleteMessage(token string, chatID, messageID int64) {
 	}
 }
 
-func editMessage(token string, chatID, messageID int64, text string, keyboard interface{}) {
+func editMessage(token string, chatID, messageID int64, text string, keyboard interface{}) bool {
 	params := map[string]interface{}{
 		"chat_id":    chatID,
 		"message_id": messageID,
@@ -299,8 +304,14 @@ func editMessage(token string, chatID, messageID int64, text string, keyboard in
 		params["reply_markup"] = keyboard
 	}
 	if _, err := callAPI(token, "editMessageText", params); err != nil {
+		// 内容未变化时 Telegram 返回 400，视为编辑成功，无需发送新消息
+		if strings.Contains(strings.ToLower(err.Error()), "not modified") {
+			return true
+		}
 		log.Println("[telegram] editMessageText:", err)
+		return false
 	}
+	return true
 }
 
 func answerCallback(token, callbackID, text string) {
@@ -432,8 +443,9 @@ func handleUpdate(token string, upd *tgUpdate) {
 		return
 	}
 	text := strings.TrimSpace(upd.Message.Text)
+	cmd, arg := splitCommand(text)
 	// 任意斜杠命令都会结束进行中的规则会话
-	if strings.HasPrefix(text, "/") {
+	if cmd != "" {
 		ruleResetSession()
 	}
 	// 规则会话进行中时，普通文本作为规则内容处理
@@ -441,26 +453,46 @@ func handleUpdate(token string, upd *tgUpdate) {
 		return
 	}
 	switch {
-	case text == "/start" || text == "/help":
+	case cmd == "start" || cmd == "help":
 		sendMessage(token, chatID, helpText(), nil)
-	case strings.HasPrefix(text, "/add"):
-		handleAdd(token, chatID, text)
-	case text == "/list":
+	case cmd == "add":
+		handleAdd(token, chatID, arg)
+	case cmd == "list":
 		handleList(token, chatID)
-	case text == "/test":
+	case cmd == "test":
 		handleTest(token, chatID)
-	case text == "/del":
+	case cmd == "speed":
+		handleSpeed(token, chatID, arg)
+	case cmd == "del":
 		handleDel(token, chatID)
-	case text == "/sub" || text == "/link":
+	case cmd == "sub" || cmd == "link":
 		handleSub(token, chatID)
-	case strings.HasPrefix(text, "/rule"):
-		handleRule(token, chatID, strings.TrimSpace(strings.TrimPrefix(text, "/rule")))
-	case strings.HasPrefix(text, "/"):
+	case cmd == "rule":
+		handleRule(token, chatID, arg)
+	case cmd != "":
 		sendMessage(token, chatID, "未知命令，发送 /help 查看用法。", nil)
 	case strings.Contains(text, "://"):
 		// 直接发送节点/订阅链接（未加 /add）时自动按添加处理
-		handleAdd(token, chatID, "/add "+text)
+		handleAdd(token, chatID, text)
 	}
+}
+
+// splitCommand 解析 "/cmd@botname arg" 形式的命令，返回小写命令名（不含 /）与参数。
+// 兼容群里携带 @机器人用户名 的命令后缀，并避免 "/speedy" 误匹配 "/speed"。
+func splitCommand(text string) (cmd, arg string) {
+	if !strings.HasPrefix(text, "/") {
+		return "", ""
+	}
+	body := strings.TrimPrefix(text, "/")
+	if i := strings.IndexAny(body, " \t\r\n"); i >= 0 {
+		cmd, arg = body[:i], strings.TrimSpace(body[i+1:])
+	} else {
+		cmd = body
+	}
+	if i := strings.IndexByte(cmd, '@'); i >= 0 {
+		cmd = cmd[:i]
+	}
+	return strings.ToLower(cmd), arg
 }
 
 func helpText() string {
@@ -468,6 +500,7 @@ func helpText() string {
 		"/add 节点链接 — 添加节点（同名自动替换）\n" +
 		"/list — 节点列表（点击查看详情）\n" +
 		"/test — 测试节点连通性\n" +
+		"/speed [节点名] — 单节点真实测速（延迟/下载/上传）\n" +
 		"/del — 删除节点（点击即删）\n" +
 		"/sub — 获取订阅链接\n" +
 		"/rule — 模板规则管理（添加/删除规则）\n\n" +
@@ -477,7 +510,7 @@ func helpText() string {
 /* ---------------- /add ---------------- */
 
 func handleAdd(token string, chatID int64, text string) {
-	arg := strings.TrimSpace(strings.TrimPrefix(text, "/add"))
+	arg := strings.TrimSpace(text)
 	if arg == "" {
 		sendMessage(token, chatID,
 			"用法：\n/add 节点链接\n/add 订阅链接\n\n"+
@@ -635,16 +668,29 @@ func handleList(token string, chatID int64) {
 		sendMessage(token, chatID, "暂无节点。发送 /add 节点链接 添加。", nil)
 		return
 	}
+	rows := buildNodeRows(nodes, "node:", "")
+	text := fmt.Sprintf("📋 节点列表（共 %d 个，点击查看详情）：", len(nodes))
+	if len(nodes) > maxKeyboardNodes {
+		text = fmt.Sprintf("📋 节点列表（共 %d 个，仅显示前 %d 个，点击查看详情）：", len(nodes), maxKeyboardNodes)
+	}
+	sendMessage(token, chatID, text, inlineKeyboard(rows))
+}
+
+// buildNodeRows 按每行 2 个生成节点按钮，超出上限时截断并按 prefix+id 回传
+func buildNodeRows(nodes []models.Node, prefix, labelPrefix string) [][]map[string]string {
+	if len(nodes) > maxKeyboardNodes {
+		nodes = nodes[:maxKeyboardNodes]
+	}
 	var rows [][]map[string]string
 	var row []map[string]string
 	for i, n := range nodes {
-		row = append(row, kbButton(n.Name, "node:"+strconv.Itoa(int(n.ID))))
+		row = append(row, kbButton(labelPrefix+buttonLabel(n.Name), prefix+strconv.Itoa(int(n.ID))))
 		if len(row) == 2 || i == len(nodes)-1 {
 			rows = append(rows, row)
 			row = nil
 		}
 	}
-	sendMessage(token, chatID, fmt.Sprintf("📋 节点列表（共 %d 个，点击查看详情）：", len(nodes)), inlineKeyboard(rows))
+	return rows
 }
 
 func handleCallback(token string, chatID int64, messageID int64, cbID, data string) {
@@ -668,21 +714,58 @@ func handleCallback(token string, chatID int64, messageID int64, cbID, data stri
 				if groups == "" {
 					groups = "无"
 				}
-				text := fmt.Sprintf("🔎 节点详情\n\n名称：%s\n分组：%s\n链接：\n<code>%s</code>",
-					htmlEscape(n.Name), htmlEscape(groups), htmlEscape(n.Link))
-				editMessage(token, chatID, messageID, text, nil)
+				latStr := fmtStoredLatency(n.Latency)
+				spdStr := "未测速"
+				if n.Download != 0 || n.Upload != 0 {
+					spdStr = "↓ " + fmtStoredSpeed(n.Download) + " · ↑ " + fmtStoredSpeed(n.Upload)
+				}
+				text := fmt.Sprintf("🔎 节点详情\n\n名称：%s\n分组：%s\n延迟：%s\n速度：%s\n链接：\n<code>%s</code>",
+					htmlEscape(n.Name), htmlEscape(truncateRunes(groups, 200)), latStr, spdStr,
+					htmlEscape(truncateRunes(n.Link, 1500)))
+				kb := inlineKeyboard([][]map[string]string{
+					{kbButton("⚡ 真实测速（延迟/下载/上传）", "sp:"+strconv.Itoa(int(n.ID))), kbButton("🗑 删除", "del:"+strconv.Itoa(int(n.ID)))},
+				})
+				editMessage(token, chatID, messageID, text, kb)
 				answerCallback(token, cbID, "已加载详情")
 				return
 			}
 		}
 		answerCallback(token, cbID, "节点不存在")
+	case strings.HasPrefix(data, "sp:"):
+		idStr := strings.TrimPrefix(data, "sp:")
+		id, _ := strconv.Atoi(idStr)
+		var target *models.Node
+		nodes := mustNodes()
+		for i := range nodes {
+			if int(nodes[i].ID) == id {
+				target = &nodes[i]
+				break
+			}
+		}
+		if target == nil {
+			answerCallback(token, cbID, "节点不存在")
+			return
+		}
+		if !beginSpeedRun(int(target.ID)) {
+			answerCallback(token, cbID, "该节点正在测速中，请稍候…")
+			return
+		}
+		answerCallback(token, cbID, "开始测速…")
+		editMessage(token, chatID, messageID,
+			fmt.Sprintf("⏳ 正在对「%s」执行真实代理测速（延迟 / 下载 / 上传），请稍候…", htmlEscape(target.Name)), nil)
+		nd := *target
+		go func() {
+			defer endSpeedRun(int(nd.ID))
+			runBotSpeedTest(token, chatID, messageID, nd)
+		}()
 	case strings.HasPrefix(data, "del:"):
 		idStr := strings.TrimPrefix(data, "del:")
 		id, _ := strconv.Atoi(idStr)
+		nodes := mustNodes()
 		var found *models.Node
-		for i := range mustNodes() {
-			if int(mustNodes()[i].ID) == id {
-				found = &mustNodes()[i]
+		for i := range nodes {
+			if int(nodes[i].ID) == id {
+				found = &nodes[i]
 				break
 			}
 		}
@@ -710,20 +793,104 @@ func renderDelList(token string, chatID int64, messageID int64) {
 	}
 	var rows [][]map[string]string
 	var row []map[string]string
-	for i, n := range nodes {
-		row = append(row, kbButton("🗑 "+n.Name, "del:"+strconv.Itoa(int(n.ID))))
-		if len(row) == 2 || i == len(nodes)-1 {
+	shown := nodes
+	truncated := false
+	if len(shown) > maxKeyboardNodes {
+		shown = shown[:maxKeyboardNodes]
+		truncated = true
+	}
+	for i, n := range shown {
+		row = append(row, kbButton("🗑 "+buttonLabel(n.Name), "del:"+strconv.Itoa(int(n.ID))))
+		if len(row) == 2 || i == len(shown)-1 {
 			rows = append(rows, row)
 			row = nil
 		}
 	}
-	editMessage(token, chatID, messageID,
-		fmt.Sprintf("🗑 点击节点名称删除（共 %d 个）：", len(nodes)), inlineKeyboard(rows))
+	text := fmt.Sprintf("🗑 点击节点名称删除（共 %d 个）：", len(nodes))
+	if truncated {
+		text = fmt.Sprintf("🗑 点击节点名称删除（共 %d 个，仅显示前 %d 个）：", len(nodes), maxKeyboardNodes)
+	}
+	editMessage(token, chatID, messageID, text, inlineKeyboard(rows))
 }
 
 func mustNodes() []models.Node {
 	ns, _ := models.GetNodeList()
 	return ns
+}
+
+const (
+	maxMessageRunes  = 3800 // 预留 Telegram 4096 上限与截断提示的余量
+	maxKeyboardNodes = 50   // 单个内联键盘最多展示的节点数
+	maxButtonRunes   = 24
+)
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	if max <= 1 {
+		return string(r[:max])
+	}
+	return string(r[:max-1]) + "…"
+}
+
+func clipMessage(s string) string {
+	r := []rune(s)
+	if len(r) <= maxMessageRunes {
+		return s
+	}
+	out := string(r[:maxMessageRunes])
+	// 避免在 HTML 实体（如 &amp;）中间截断导致 Telegram 解析失败
+	if i := strings.LastIndexByte(out, '&'); i >= 0 && !strings.Contains(out[i:], ";") {
+		out = out[:i]
+	}
+	return out + "\n\n…（内容过长已截断）"
+}
+
+func buttonLabel(name string) string {
+	if name == "" {
+		name = "(未命名)"
+	}
+	return truncateRunes(name, maxButtonRunes)
+}
+
+func fmtStoredLatency(v int) string {
+	switch {
+	case v > 0:
+		return fmt.Sprintf("%d ms", v)
+	case v < 0:
+		return "超时"
+	default:
+		return "未测速"
+	}
+}
+
+func fmtStoredSpeed(v float64) string {
+	switch {
+	case v > 0:
+		return fmt.Sprintf("%.2f MB/s", v)
+	case v < 0:
+		return "失败"
+	default:
+		return "未测速"
+	}
+}
+
+func beginSpeedRun(id int) bool {
+	speedRunMu.Lock()
+	defer speedRunMu.Unlock()
+	if speedRunIDs[id] {
+		return false
+	}
+	speedRunIDs[id] = true
+	return true
+}
+
+func endSpeedRun(id int) {
+	speedRunMu.Lock()
+	delete(speedRunIDs, id)
+	speedRunMu.Unlock()
 }
 
 /* ---------------- /test ---------------- */
@@ -768,7 +935,7 @@ func handleTest(token string, chatID int64) {
 		}
 	}
 	sendMessage(token, chatID,
-		fmt.Sprintf("📊 连通性测试完成（%d/%d 可达）：\n\n%s", online, len(nodes), sb.String()), nil)
+		clipMessage(fmt.Sprintf("📊 连通性测试完成（%d/%d 可达）：\n\n%s", online, len(nodes), sb.String())), nil)
 }
 
 func testNode(n models.Node) testResult {
@@ -791,6 +958,115 @@ func testNode(n models.Node) testResult {
 	return testResult{name: n.Name, ok: true, ms: time.Since(start).Milliseconds()}
 }
 
+/* ---------------- /speed ---------------- */
+
+func handleSpeed(token string, chatID int64, arg string) {
+	nodes := mustNodes()
+	if len(nodes) == 0 {
+		sendMessage(token, chatID, "暂无节点。发送 /add 节点链接 添加。", nil)
+		return
+	}
+	if arg != "" {
+		var matched *models.Node
+		for i := range nodes {
+			if strings.EqualFold(nodes[i].Name, arg) {
+				matched = &nodes[i]
+				break
+			}
+		}
+		if matched == nil {
+			lower := strings.ToLower(arg)
+			var cands []models.Node
+			for _, n := range nodes {
+				if strings.Contains(strings.ToLower(n.Name), lower) {
+					cands = append(cands, n)
+				}
+			}
+			if len(cands) == 0 {
+				sendMessage(token, chatID, "未找到匹配的节点："+htmlEscape(arg), nil)
+				return
+			}
+			if len(cands) > 1 {
+				rows := buildNodeRows(cands, "sp:", "⚡ ")
+				sendMessage(token, chatID,
+					fmt.Sprintf("找到 %d 个匹配「%s」的节点，请选择要测速的节点：", len(cands), htmlEscape(arg)),
+					inlineKeyboard(rows))
+				return
+			}
+			matched = &cands[0]
+		}
+		nd := *matched
+		if !beginSpeedRun(int(nd.ID)) {
+			sendMessage(token, chatID, "节点「"+htmlEscape(nd.Name)+"」正在测速中，请稍候…", nil)
+			return
+		}
+		msgID := sendMessage(token, chatID,
+			fmt.Sprintf("⏳ 正在对「%s」执行真实代理测速（延迟 / 下载 / 上传），请稍候…", htmlEscape(nd.Name)), nil)
+		go func() {
+			defer endSpeedRun(int(nd.ID))
+			runBotSpeedTest(token, chatID, msgID, nd)
+		}()
+		return
+	}
+	rows := buildNodeRows(nodes, "sp:", "⚡ ")
+	text := fmt.Sprintf("⚡ 选择要测速的节点（共 %d 个）：", len(nodes))
+	if len(nodes) > maxKeyboardNodes {
+		text = fmt.Sprintf("⚡ 选择要测速的节点（共 %d 个，仅显示前 %d 个，可用 /speed 节点名 指定）：", len(nodes), maxKeyboardNodes)
+	}
+	sendMessage(token, chatID, text, inlineKeyboard(rows))
+}
+
+func fmtBotSpeed(v float64) string {
+	if v <= 0 {
+		return "失败"
+	}
+	return fmt.Sprintf("%.2f MB/s", v)
+}
+
+func runBotSpeedTest(token string, chatID int64, messageID int64, nd models.Node) {
+	cfg := models.ReadConfig()
+	timeoutMS := cfg.LatencyTimeoutMS
+	if timeoutMS <= 0 {
+		timeoutMS = 4000
+	}
+	latencyTimeout := time.Duration(timeoutMS) * time.Millisecond
+	transferLimit := 12 * time.Second
+	// 启动等待 + 延迟 + 下载 + 上传，留 10 秒余量，避免延迟配置较大时外层提前取消
+	overall := 10*time.Second + latencyTimeout + 2*transferLimit
+	ctx, cancel := context.WithTimeout(context.Background(), overall)
+	defer cancel()
+
+	res, err := node.RunNodeSpeedTest(ctx, nd.Link, node.SpeedTestOptions{
+		LatencyURL:     cfg.LatencyTestURL,
+		LatencyTimeout: latencyTimeout,
+		DownloadURL:    cfg.SpeedDownloadURL,
+		UploadURL:      cfg.SpeedUploadURL,
+		TransferLimit:  transferLimit,
+	})
+	idBtn := "sp:" + strconv.Itoa(int(nd.ID))
+	detailBtn := "node:" + strconv.Itoa(int(nd.ID))
+	if err != nil {
+		kb := inlineKeyboard([][]map[string]string{{kbButton("🔄 重新测速", idBtn), kbButton("🔎 节点详情", detailBtn)}})
+		sendOrEdit(token, chatID, messageID,
+			fmt.Sprintf("❌ 测速失败（%s）：\n%s", htmlEscape(nd.Name), htmlEscape(err.Error())), kb)
+		return
+	}
+	if err := nd.SetSpeedResult(res.Latency, res.Download, res.Upload); err != nil {
+		log.Println("[telegram] 保存测速结果失败:", err)
+	}
+	kb := inlineKeyboard([][]map[string]string{{kbButton("🔄 重新测速", idBtn), kbButton("🔎 节点详情", detailBtn)}})
+	if res.Latency < 0 {
+		models.OpLogAdd("Telegram", "节点测速", fmt.Sprintf("%s 超时/不可达", nd.Name))
+		sendOrEdit(token, chatID, messageID,
+			fmt.Sprintf("⚡ <b>%s</b>\n\n❌ 节点超时或不可达", htmlEscape(nd.Name)), kb)
+		return
+	}
+	models.OpLogAdd("Telegram", "节点测速", fmt.Sprintf("%s %dms ↓%.2fMB/s ↑%.2fMB/s", nd.Name, res.Latency, res.Download, res.Upload))
+	text := fmt.Sprintf("⚡ <b>测速结果：%s</b>\n\n⏱ 延迟：<code>%d ms</code>\n⬇️ 下载：<code>%s</code>\n⬆️ 上传：<code>%s</code>",
+		htmlEscape(nd.Name), res.Latency, fmtBotSpeed(res.Download), fmtBotSpeed(res.Upload))
+	sendOrEdit(token, chatID, messageID, text, kb)
+}
+
 /* ---------------- /del ---------------- */
 
 func handleDel(token string, chatID int64) {
@@ -799,21 +1075,15 @@ func handleDel(token string, chatID int64) {
 		sendMessage(token, chatID, "暂无节点。", nil)
 		return
 	}
-	sendMessage(token, chatID,
-		fmt.Sprintf("🗑 点击节点名称删除（共 %d 个）：", len(nodes)), delKeyboard(nodes))
+	text := fmt.Sprintf("🗑 点击节点名称删除（共 %d 个）：", len(nodes))
+	if len(nodes) > maxKeyboardNodes {
+		text = fmt.Sprintf("🗑 点击节点名称删除（共 %d 个，仅显示前 %d 个）：", len(nodes), maxKeyboardNodes)
+	}
+	sendMessage(token, chatID, text, delKeyboard(nodes))
 }
 
 func delKeyboard(nodes []models.Node) map[string]interface{} {
-	var rows [][]map[string]string
-	var row []map[string]string
-	for i, n := range nodes {
-		row = append(row, kbButton("🗑 "+n.Name, "del:"+strconv.Itoa(int(n.ID))))
-		if len(row) == 2 || i == len(nodes)-1 {
-			rows = append(rows, row)
-			row = nil
-		}
-	}
-	return inlineKeyboard(rows)
+	return inlineKeyboard(buildNodeRows(nodes, "del:", "🗑 "))
 }
 
 /* ---------------- /sub ---------------- */
@@ -847,7 +1117,7 @@ func handleSub(token string, chatID int64) {
 		sb.WriteString("通用：<code>" + base + "</code>\n")
 		sb.WriteString("Clash：<code>" + base + "&amp;client=clash</code>\n\n")
 	}
-	sendMessage(token, chatID, strings.TrimRight(sb.String(), "\n"), nil)
+	sendMessage(token, chatID, clipMessage(strings.TrimRight(sb.String(), "\n")), nil)
 }
 
 func htmlEscape(s string) string {
