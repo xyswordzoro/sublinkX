@@ -1,6 +1,9 @@
 package telegram
 
 import (
+	"encoding/json"
+	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"testing"
@@ -103,6 +106,58 @@ func TestClipMessage(t *testing.T) {
 	got = clipMessage(withEntity)
 	if strings.Contains(got, "&a") || strings.HasSuffix(strings.Split(got, "\n\n")[0], "&") {
 		t.Errorf("不应在 HTML 实体中间截断: %q", got[len(got)-30:])
+	}
+}
+
+type captureTGRoundTripper struct {
+	bodies [][]byte
+}
+
+func (c *captureTGRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	b, _ := io.ReadAll(r.Body)
+	c.bodies = append(c.bodies, b)
+	return &http.Response{
+		StatusCode: 200,
+		Body:       io.NopCloser(strings.NewReader(`{"ok":true,"result":{"message_id":1}}`)),
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Request:    r,
+	}, nil
+}
+
+func TestNilKeyboardOmittedFromReplyMarkup(t *testing.T) {
+	rt := &captureTGRoundTripper{}
+	old := httpClient
+	httpClient = &http.Client{Transport: rt}
+	defer func() { httpClient = old }()
+
+	var typedNil map[string]interface{}
+	sendMessage("fake-token", 1, "msg", typedNil)
+	editMessage("fake-token", 1, 2, "msg", nil)
+	sendOrEdit("fake-token", 1, 2, "msg", typedNil)
+
+	if len(rt.bodies) != 3 {
+		t.Fatalf("应发出 3 个请求，实际 %d", len(rt.bodies))
+	}
+	for i, b := range rt.bodies {
+		var payload map[string]interface{}
+		if err := json.Unmarshal(b, &payload); err != nil {
+			t.Fatalf("请求 %d JSON 解析失败: %v", i, err)
+		}
+		if _, exists := payload["reply_markup"]; exists {
+			t.Fatalf("请求 %d 不应包含 reply_markup: %s", i, string(b))
+		}
+	}
+
+	// 非空键盘仍应正常携带
+	kb := inlineKeyboard([][]map[string]string{{kbButton("A", "a")}})
+	rt.bodies = nil
+	sendMessage("fake-token", 1, "msg", kb)
+	var payload map[string]interface{}
+	if err := json.Unmarshal(rt.bodies[0], &payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := payload["reply_markup"].(map[string]interface{}); !ok {
+		t.Fatalf("非空键盘应写入 reply_markup: %s", string(rt.bodies[0]))
 	}
 }
 

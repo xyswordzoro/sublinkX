@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -256,6 +257,21 @@ func maskTokenInErr(msg, token string) string {
 	return msg
 }
 
+// isNilKeyboard 检测 nil 或带类型的 nil map/slice，避免被 JSON 序列化成 null，
+// 导致 Telegram 返回 "object expected as reply markup"。
+func isNilKeyboard(keyboard interface{}) bool {
+	if keyboard == nil {
+		return true
+	}
+	v := reflect.ValueOf(keyboard)
+	switch v.Kind() {
+	case reflect.Map, reflect.Slice, reflect.Pointer, reflect.Interface:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 // sendMessage 发送消息，返回消息 ID（失败返回 0），供会话流程追踪清理
 func sendMessage(token string, chatID int64, text string, keyboard interface{}) int64 {
 	params := map[string]interface{}{
@@ -263,7 +279,7 @@ func sendMessage(token string, chatID int64, text string, keyboard interface{}) 
 		"text":       text,
 		"parse_mode": "HTML",
 	}
-	if keyboard != nil {
+	if !isNilKeyboard(keyboard) {
 		params["reply_markup"] = keyboard
 	}
 	result, err := callAPI(token, "sendMessage", params)
@@ -302,7 +318,7 @@ func editMessage(token string, chatID, messageID int64, text string, keyboard in
 		"text":       text,
 		"parse_mode": "HTML",
 	}
-	if keyboard != nil {
+	if !isNilKeyboard(keyboard) {
 		params["reply_markup"] = keyboard
 	}
 	if _, err := callAPI(token, "editMessageText", params); err != nil {
