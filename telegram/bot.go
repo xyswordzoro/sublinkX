@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -32,7 +33,7 @@ var (
 	seenIDs = map[int64]bool{} // 已处理的 update_id，防止重复回复
 
 	speedRunMu  sync.Mutex
-	speedRunIDs = map[int]bool{} // 正在测速的节点 ID，避免重复触发并发生成多个 mihomo 进程
+	speedRunIDs = map[string]bool{} // 正在测速的任务（节点 ID / 链接哈希），避免重复触发并发生成多个 mihomo 进程
 )
 
 // maxUpdateAge 超过此时间的历史消息不再回复（切换 bot / 长时间停机后避免旧消息刷屏）
@@ -101,6 +102,7 @@ var botCommands = []map[string]string{
 	{"command": "list", "description": "节点列表"},
 	{"command": "test", "description": "测试节点连通性"},
 	{"command": "speed", "description": "单节点真实测速（延迟/下载/上传）"},
+	{"command": "x", "description": "直接测速节点链接（不保存节点）"},
 	{"command": "del", "description": "删除节点"},
 	{"command": "sub", "description": "获取订阅链接"},
 	{"command": "rule", "description": "模板规则管理"},
@@ -463,6 +465,8 @@ func handleUpdate(token string, upd *tgUpdate) {
 		handleTest(token, chatID)
 	case cmd == "speed":
 		handleSpeed(token, chatID, arg)
+	case cmd == "x":
+		handleLinkSpeed(token, chatID, arg)
 	case cmd == "del":
 		handleDel(token, chatID)
 	case cmd == "sub" || cmd == "link":
@@ -501,6 +505,7 @@ func helpText() string {
 		"/list — 节点列表（点击查看详情）\n" +
 		"/test — 测试节点连通性\n" +
 		"/speed [节点名] — 单节点真实测速（延迟/下载/上传）\n" +
+		"/x 节点链接 — 直接测速链接，不添加节点/写入订阅\n" +
 		"/del — 删除节点（点击即删）\n" +
 		"/sub — 获取订阅链接\n" +
 		"/rule — 模板规则管理（添加/删除规则）\n\n" +
@@ -746,7 +751,7 @@ func handleCallback(token string, chatID int64, messageID int64, cbID, data stri
 			answerCallback(token, cbID, "节点不存在")
 			return
 		}
-		if !beginSpeedRun(int(target.ID)) {
+		if !beginSpeedRun(nodeSpeedKey(int(target.ID))) {
 			answerCallback(token, cbID, "该节点正在测速中，请稍候…")
 			return
 		}
@@ -755,7 +760,7 @@ func handleCallback(token string, chatID int64, messageID int64, cbID, data stri
 			fmt.Sprintf("⏳ 正在对「%s」执行真实代理测速（延迟 / 下载 / 上传），请稍候…", htmlEscape(target.Name)), nil)
 		nd := *target
 		go func() {
-			defer endSpeedRun(int(nd.ID))
+			defer endSpeedRun(nodeSpeedKey(int(nd.ID)))
 			runBotSpeedTest(token, chatID, messageID, nd)
 		}()
 	case strings.HasPrefix(data, "del:"):
@@ -877,19 +882,23 @@ func fmtStoredSpeed(v float64) string {
 	}
 }
 
-func beginSpeedRun(id int) bool {
+func nodeSpeedKey(id int) string {
+	return "node:" + strconv.Itoa(id)
+}
+
+func beginSpeedRun(key string) bool {
 	speedRunMu.Lock()
 	defer speedRunMu.Unlock()
-	if speedRunIDs[id] {
+	if speedRunIDs[key] {
 		return false
 	}
-	speedRunIDs[id] = true
+	speedRunIDs[key] = true
 	return true
 }
 
-func endSpeedRun(id int) {
+func endSpeedRun(key string) {
 	speedRunMu.Lock()
-	delete(speedRunIDs, id)
+	delete(speedRunIDs, key)
 	speedRunMu.Unlock()
 }
 
@@ -996,14 +1005,14 @@ func handleSpeed(token string, chatID int64, arg string) {
 			matched = &cands[0]
 		}
 		nd := *matched
-		if !beginSpeedRun(int(nd.ID)) {
+		if !beginSpeedRun(nodeSpeedKey(int(nd.ID))) {
 			sendMessage(token, chatID, "节点「"+htmlEscape(nd.Name)+"」正在测速中，请稍候…", nil)
 			return
 		}
 		msgID := sendMessage(token, chatID,
 			fmt.Sprintf("⏳ 正在对「%s」执行真实代理测速（延迟 / 下载 / 上传），请稍候…", htmlEscape(nd.Name)), nil)
 		go func() {
-			defer endSpeedRun(int(nd.ID))
+			defer endSpeedRun(nodeSpeedKey(int(nd.ID)))
 			runBotSpeedTest(token, chatID, msgID, nd)
 		}()
 		return
@@ -1023,7 +1032,7 @@ func fmtBotSpeed(v float64) string {
 	return fmt.Sprintf("%.2f MB/s", v)
 }
 
-func runBotSpeedTest(token string, chatID int64, messageID int64, nd models.Node) {
+func botSpeedTestOptions() (node.SpeedTestOptions, time.Duration) {
 	cfg := models.ReadConfig()
 	timeoutMS := cfg.LatencyTimeoutMS
 	if timeoutMS <= 0 {
@@ -1033,16 +1042,21 @@ func runBotSpeedTest(token string, chatID int64, messageID int64, nd models.Node
 	transferLimit := 12 * time.Second
 	// 启动等待 + 延迟 + 下载 + 上传，留 10 秒余量，避免延迟配置较大时外层提前取消
 	overall := 10*time.Second + latencyTimeout + 2*transferLimit
-	ctx, cancel := context.WithTimeout(context.Background(), overall)
-	defer cancel()
-
-	res, err := node.RunNodeSpeedTest(ctx, nd.Link, node.SpeedTestOptions{
+	return node.SpeedTestOptions{
 		LatencyURL:     cfg.LatencyTestURL,
 		LatencyTimeout: latencyTimeout,
 		DownloadURL:    cfg.SpeedDownloadURL,
 		UploadURL:      cfg.SpeedUploadURL,
 		TransferLimit:  transferLimit,
-	})
+	}, overall
+}
+
+func runBotSpeedTest(token string, chatID int64, messageID int64, nd models.Node) {
+	opts, overall := botSpeedTestOptions()
+	ctx, cancel := context.WithTimeout(context.Background(), overall)
+	defer cancel()
+
+	res, err := node.RunNodeSpeedTest(ctx, nd.Link, opts)
 	idBtn := "sp:" + strconv.Itoa(int(nd.ID))
 	detailBtn := "node:" + strconv.Itoa(int(nd.ID))
 	if err != nil {
@@ -1065,6 +1079,77 @@ func runBotSpeedTest(token string, chatID int64, messageID int64, nd models.Node
 	text := fmt.Sprintf("⚡ <b>测速结果：%s</b>\n\n⏱ 延迟：<code>%d ms</code>\n⬇️ 下载：<code>%s</code>\n⬆️ 上传：<code>%s</code>",
 		htmlEscape(nd.Name), res.Latency, fmtBotSpeed(res.Download), fmtBotSpeed(res.Upload))
 	sendOrEdit(token, chatID, messageID, text, kb)
+}
+
+/* ---------------- /x 直接测速节点链接（不保存节点） ---------------- */
+
+// prepareLinkSpeed 校验节点链接可解析且协议受支持，返回展示用节点名
+func prepareLinkSpeed(link string) (string, error) {
+	link = strings.TrimSpace(link)
+	if link == "" {
+		return "", errors.New("链接为空")
+	}
+	if !strings.Contains(link, "://") {
+		return "", errors.New("无效的节点链接：需包含协议头（如 ss://、vmess://、vless:// 等）")
+	}
+	name, err := resolveNodeName(link)
+	if err != nil {
+		return "", fmt.Errorf("无法解析节点链接：%v", err)
+	}
+	if len(node.LinksToProxies([]string{link}, node.SqlConfig{Udp: true})) == 0 {
+		return "", errors.New("不支持的节点协议或链接格式不正确")
+	}
+	return name, nil
+}
+
+func handleLinkSpeed(token string, chatID int64, link string) {
+	link = strings.TrimSpace(link)
+	if link == "" {
+		sendMessage(token, chatID,
+			"用法：/x 节点链接\n"+
+				"直接测速，不添加节点、不写入订阅。\n"+
+				"示例：/x ss://...#节点名", nil)
+		return
+	}
+	name, err := prepareLinkSpeed(link)
+	if err != nil {
+		sendMessage(token, chatID, "❌ "+htmlEscape(err.Error()), nil)
+		return
+	}
+	key := "link:" + fmt.Sprintf("%x", md5.Sum([]byte(link)))
+	if !beginSpeedRun(key) {
+		sendMessage(token, chatID, "该链接正在测速中，请稍候…", nil)
+		return
+	}
+	msgID := sendMessage(token, chatID,
+		fmt.Sprintf("⏳ 正在对「%s」执行真实代理测速（延迟 / 下载 / 上传），不会保存该节点…", htmlEscape(name)), nil)
+	go func() {
+		defer endSpeedRun(key)
+		runLinkSpeedTest(token, chatID, msgID, name, link)
+	}()
+}
+
+func runLinkSpeedTest(token string, chatID int64, messageID int64, name, link string) {
+	opts, overall := botSpeedTestOptions()
+	ctx, cancel := context.WithTimeout(context.Background(), overall)
+	defer cancel()
+
+	res, err := node.RunNodeSpeedTest(ctx, link, opts)
+	if err != nil {
+		sendOrEdit(token, chatID, messageID,
+			fmt.Sprintf("❌ 测速失败（%s）：\n%s\n\n该节点未保存。", htmlEscape(name), htmlEscape(err.Error())), nil)
+		return
+	}
+	if res.Latency < 0 {
+		models.OpLogAdd("Telegram", "链接测速", fmt.Sprintf("%s 超时/不可达", name))
+		sendOrEdit(token, chatID, messageID,
+			fmt.Sprintf("⚡ <b>%s</b>\n\n❌ 节点超时或不可达\n\n<i>未保存该节点</i>", htmlEscape(name)), nil)
+		return
+	}
+	models.OpLogAdd("Telegram", "链接测速", fmt.Sprintf("%s %dms ↓%.2fMB/s ↑%.2fMB/s", name, res.Latency, res.Download, res.Upload))
+	text := fmt.Sprintf("⚡ <b>测速结果：%s</b>\n\n⏱ 延迟：<code>%d ms</code>\n⬇️ 下载：<code>%s</code>\n⬆️ 上传：<code>%s</code>\n\n<i>未保存该节点</i>",
+		htmlEscape(name), res.Latency, fmtBotSpeed(res.Download), fmtBotSpeed(res.Upload))
+	sendOrEdit(token, chatID, messageID, text, nil)
 }
 
 /* ---------------- /del ---------------- */

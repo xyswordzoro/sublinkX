@@ -106,6 +106,23 @@ func TestClipMessage(t *testing.T) {
 	}
 }
 
+func TestPrepareLinkSpeed(t *testing.T) {
+	link := "ss://MjAyMi1ibGFrZTMtYWVzLTEyOC1nY206TDdkZTYwWkZvWktpbDN4TkJ5OWp6UT09@sh-jp.111777.xyz:59283#SH-JP"
+	name, err := prepareLinkSpeed(link)
+	if err != nil {
+		t.Fatalf("合法 ss 链接解析失败: %v", err)
+	}
+	if name != "SH-JP" {
+		t.Fatalf("节点名解析错误: got %q want SH-JP", name)
+	}
+	bad := []string{"", "not-a-link", "unknown://foo@bar:1#x"}
+	for _, b := range bad {
+		if _, err := prepareLinkSpeed(b); err == nil {
+			t.Errorf("非法链接应返回错误: %q", b)
+		}
+	}
+}
+
 func TestDelCallbackSingleQuery(t *testing.T) {
 	defer setupTestDB(t)()
 
