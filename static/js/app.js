@@ -25,6 +25,8 @@ var ICONS = {
   check: '<polyline points="20 6 9 17 4 12"/>',
   trendup: '<polyline points="23 6 13.5 15.5 8.5 10.5 1 18"/><polyline points="17 6 23 6 23 12"/>',
   trenddown: '<polyline points="23 18 13.5 8.5 8.5 13.5 1 6"/><polyline points="17 18 23 18 23 12"/>',
+  down: '<line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/>',
+  up: '<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>',
   activity: '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
   globe: '<circle cx="12" cy="12" r="10"/><path d="M21.54 15H17a2 2 0 0 0-2 2v4.54"/><path d="M7 3.34V5a3 3 0 0 0 3 3a2 2 0 0 1 2 2c0 1.1.9 2 2 2a2 2 0 0 0 2-2c0-1.1.9-2 2-2h3.17"/><path d="M11 21.95V18a2 2 0 0 0-2-2a2 2 0 0 1-2-2v-1a2 2 0 0 0-2-2H2.05"/>',
   pie: '<path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10z"/>',
@@ -718,7 +720,27 @@ function nodeCardLatency(v) {
   if (!v) return '<span class="nc-lat dim">未测速</span>';
   if (v < 0) return '<span class="nc-lat bad">超时</span>';
   var cls = v <= 300 ? 'good' : (v <= 800 ? 'mid' : 'slow');
-  return '<span class="nc-lat ' + cls + '">' + v + 'ms</span>';
+  return '<span class="nc-lat ' + cls + '">' + v + ' ms</span>';
+}
+
+function speedCellHtml(dir, label, v) {
+  var cls = dir;
+  var val;
+  var unit = '';
+  if (v > 0) {
+    val = Number(v).toFixed(1);
+    unit = '<small>MB/s</small>';
+  } else if (v < 0) {
+    val = '失败';
+    cls += ' failed';
+  } else {
+    val = '未测速';
+    cls += ' untested';
+  }
+  return '<div class="nc-speed ' + cls + '">' +
+    '<span class="nc-speed-label">' + icon(dir === 'down' ? 'down' : 'up', 11) + label + '</span>' +
+    '<span class="nc-speed-val"><b>' + val + '</b>' + unit + '</span>' +
+  '</div>';
 }
 
 function fmtSpeedVal(v) {
@@ -737,17 +759,21 @@ function speedBadgeHtml(n) {
 
 function nodeCardHtml(n) {
   var flag = n.Country ? '<img class="nc-flag" src="https://flagcdn.com/w40/' + esc(n.Country.toLowerCase()) + '.png" alt="' + esc(n.Country) + '" title="' + esc(n.Country) + '" onerror="this.style.display=\'none\'"/>' : '';
-  var spd = (n.Download > 0 || n.Upload > 0)
-    ? '<span class="nc-spd">↓' + (n.Download > 0 ? Number(n.Download).toFixed(1) : '-') + ' ↑' + (n.Upload > 0 ? Number(n.Upload).toFixed(1) : '-') + ' MB/s</span>'
-    : '';
+  var protoParts = nodeProtoMeta(n.Link).split(' :: ');
+  var proto = esc(protoParts[0]) + (protoParts[1] ? ' <i>· ' + esc(protoParts[1].toUpperCase()) + '</i>' : '');
   return '<article class="node-card" data-id="' + n.ID + '">' +
     '<div class="nc-head">' +
       '<b class="nc-name" title="' + esc(n.Name || '(未命名)') + '">' + esc(n.Name || '(未命名)') + '</b>' +
       flag +
     '</div>' +
-    '<div class="nc-mid">' + nodeCardLatency(n.Latency) + spd + '</div>' +
+    '<div class="nc-meta">' + nodeCardLatency(n.Latency) +
+      '<span class="nc-proto">' + proto + '</span>' +
+    '</div>' +
+    '<div class="nc-speeds">' +
+      speedCellHtml('down', '下载', n.Download) +
+      speedCellHtml('up', '上传', n.Upload) +
+    '</div>' +
     '<div class="nc-foot">' +
-      '<span class="nc-proto">' + esc(nodeProtoMeta(n.Link)) + '</span>' +
       '<span class="nc-ops">' +
         '<button class="nc-btn" data-act="speed" aria-label="单节点测速" title="测延迟/下载/上传">' + icon('zap', 13) + '</button>' +
         '<button class="nc-btn" data-act="copy" aria-label="复制链接" title="复制链接">' + icon('copy', 13) + '</button>' +
