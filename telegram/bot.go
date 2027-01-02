@@ -1073,28 +1073,24 @@ func runBotSpeedTest(token string, chatID int64, messageID int64, nd models.Node
 	defer cancel()
 
 	res, err := node.RunNodeSpeedTest(ctx, nd.Link, opts)
-	idBtn := "sp:" + strconv.Itoa(int(nd.ID))
-	detailBtn := "node:" + strconv.Itoa(int(nd.ID))
 	if err != nil {
-		kb := inlineKeyboard([][]map[string]string{{kbButton("🔄 重新测速", idBtn), kbButton("🔎 节点详情", detailBtn)}})
 		sendOrEdit(token, chatID, messageID,
-			fmt.Sprintf("❌ 测速失败（%s）：\n%s", htmlEscape(nd.Name), htmlEscape(err.Error())), kb)
+			fmt.Sprintf("❌ 测速失败（%s）：\n%s", htmlEscape(nd.Name), htmlEscape(err.Error())), nil)
 		return
 	}
 	if err := nd.SetSpeedResult(res.Latency, res.Download, res.Upload); err != nil {
 		log.Println("[telegram] 保存测速结果失败:", err)
 	}
-	kb := inlineKeyboard([][]map[string]string{{kbButton("🔄 重新测速", idBtn), kbButton("🔎 节点详情", detailBtn)}})
 	if res.Latency < 0 {
 		models.OpLogAdd("Telegram", "节点测速", fmt.Sprintf("%s 超时/不可达", nd.Name))
 		sendOrEdit(token, chatID, messageID,
-			fmt.Sprintf("⚡ <b>%s</b>\n\n❌ 节点超时或不可达", htmlEscape(nd.Name)), kb)
+			fmt.Sprintf("⚡ <b>%s</b>\n\n❌ 节点超时或不可达", htmlEscape(nd.Name)), nil)
 		return
 	}
 	models.OpLogAdd("Telegram", "节点测速", fmt.Sprintf("%s %dms ↓%.2fMB/s ↑%.2fMB/s", nd.Name, res.Latency, res.Download, res.Upload))
 	text := fmt.Sprintf("⚡ <b>测速结果：%s</b>\n\n⏱ 延迟：<code>%d ms</code>\n⬇️ 下载：<code>%s</code>\n⬆️ 上传：<code>%s</code>",
 		htmlEscape(nd.Name), res.Latency, fmtBotSpeed(res.Download), fmtBotSpeed(res.Upload))
-	sendOrEdit(token, chatID, messageID, text, kb)
+	sendOrEdit(token, chatID, messageID, text, nil)
 }
 
 /* ---------------- /x 直接测速节点链接（不保存节点） ---------------- */
